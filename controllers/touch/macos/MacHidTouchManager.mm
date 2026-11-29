@@ -903,24 +903,46 @@ std::vector<MacHidTouchManager::DisplayInfo> MacHidTouchManager::getDisplays()
     return result;
 }
 
+namespace
+{
+    // "vendor:model:serial" - an id without the unit number macOS gives the
+    // display. The unit number is not stable: the same screen came back as
+    // unit 1 after being unit 0, once cables and a restart had changed
+    // (bench, 2026-11-29), and its panel then had no display at all.
+    juce::String withoutUnit (const juce::String& id)
+    {
+        return id.upToFirstOccurrenceOf ("@u", false, false);
+    }
+
+    // The connected displays a saved id could mean once its unit number is
+    // set aside: the same vendor, model and serial, or the older id form.
+    std::vector<int> candidatesFor (const juce::String& savedId,
+                                    const std::vector<MacHidTouchManager::DisplayInfo>& displays)
+    {
+        std::vector<int> result;
+        const auto base = withoutUnit (savedId);
+        for (size_t i = 0; i < displays.size(); ++i)
+            if (withoutUnit (displays[i].id) == base || displays[i].legacyId == savedId)
+                result.push_back ((int) i);
+        return result;
+    }
+}
+
 int MacHidTouchManager::findDisplay (const juce::String& savedId, const std::vector<DisplayInfo>& displays)
 {
     if (savedId.isEmpty())
         return -1;
 
+    // Several connected displays look alike: only the unit number tells them
+    // apart, so an exact match is taken (and, if macOS has renumbered them,
+    // identifying the panels again sets it right).
     for (size_t i = 0; i < displays.size(); ++i)
         if (displays[i].id == savedId)
             return (int) i;
 
-    int found = -1;
-    for (size_t i = 0; i < displays.size(); ++i)
-        if (displays[i].legacyId == savedId)
-        {
-            if (found >= 0)
-                return -1;   // two displays fit: it names neither
-            found = (int) i;
-        }
-    return found;
+    // Otherwise the unit number is set aside: one display alike is the one.
+    const auto candidates = candidatesFor (savedId, displays);
+    return candidates.size() == 1 ? candidates.front() : -1;
 }
 
 bool MacHidTouchManager::needsIdentify (const PanelSettings& s, const std::vector<DisplayInfo>& displays)
@@ -931,11 +953,9 @@ bool MacHidTouchManager::needsIdentify (const PanelSettings& s, const std::vecto
     if (findDisplay (s.displayId, displays) >= 0)
         return false;
 
-    int fits = 0;
-    for (const auto& d : displays)
-        if (d.legacyId == s.displayId)
-            ++fits;
-    return fits > 1;
+    // Not found: unplugged (nothing to ask), or several look alike and the
+    // saved unit number names none of them (ask which is which).
+    return candidatesFor (s.displayId, displays).size() > 1;
 }
 
 bool MacHidTouchManager::displayArea (const PanelSettings& s, juce::Rectangle<float>& out) const
@@ -949,7 +969,14 @@ bool MacHidTouchManager::displayArea (const PanelSettings& s, juce::Rectangle<fl
             cachedDisplaysTime = now;
         }
 
-        const int index = findDisplay (s.displayId, cachedDisplays);
+        int index = findDisplay (s.displayId, cachedDisplays);
+
+        // With one display connected there is only one place a touch can
+        // mean: a panel placed on another display, now unplugged, goes to it
+        // rather than nowhere.
+        if (index < 0 && cachedDisplays.size() == 1)
+            index = 0;
+
         if (index < 0)
             return false;   // its display is not connected, or cannot be told apart
         out = cachedDisplays[(size_t) index].bounds.toFloat();
