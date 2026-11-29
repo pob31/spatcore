@@ -144,11 +144,12 @@ public:
     static std::vector<DisplayInfo> getDisplays();
 
     /** The display a saved id names, as an index into `displays`, or -1.
-        An id matches exactly; an id saved in the older form (no unit number)
-        matches when exactly one connected display fits it. Two identical
-        monitors can share vendor, model and serial - two 16" ILITEK panels
-        both report serial 0x01010101 - so only the unit number tells them
-        apart, and an older id that fits both names neither. */
+        An exact match first. Otherwise the unit number is set aside - macOS
+        renumbers displays as cables, ports and restarts change - and the id
+        names the one connected display with the same vendor, model and
+        serial (or the older id form), if exactly one fits. Two identical
+        monitors can share all three - two 16" ILITEK panels both report
+        serial 0x01010101 - and then only an exact match names one. */
     static int findDisplay (const juce::String& savedId, const std::vector<DisplayInfo>& displays);
 
     /** Whether a panel should be identified (the "touch this screen" pass):
