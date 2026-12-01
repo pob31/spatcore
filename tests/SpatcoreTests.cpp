@@ -117,7 +117,10 @@
                                  a real MCPTransport on a loopback port refuses
                                  a foreign Host, a page's Origin and a body
                                  that is not application/json before its
-                                 handler runs
+                                 handler runs; an app's own knowledge pages
+                                 and prompts replace WFS-DIY's, a page held
+                                 in memory is served from it, and a tool may
+                                 run on the thread that asked
      21. control/state/XmlPersistence  a save lands whole (same bytes as
                                  before, no temporary file left) or not at all:
                                  on Linux and macOS a file-size limit fails it
@@ -2373,6 +2376,79 @@ static void testMcpDispatcherRefusesDeepNesting()
     reply = dispatcher.handleRequest (R"({"jsonrpc":"2.0","id":1,"method":"no/such","params":)"
                                       + deepButFine + "}", context);
     CHECK (reply.contains ("-32601"));
+}
+
+// An app supplies its own knowledge pages and prompts (no WFS catalog), a
+// page held in memory is served from it, and with the handler thread set to
+// the caller a tool runs on the thread that asked - the message thread is
+// never asked for, so this test needs no dispatch loop.
+static void testMcpDispatcherTakesAnAppsCatalogAndRunsOnTheCaller()
+{
+    using namespace spatcore::control::mcp;
+
+    QuietMcpLog log;
+    NoMcpUndo undo;
+    MCPToolRegistry tools;
+    MCPChangeRecordBuffer records;
+
+    ResourceEntry page;
+    page.uri = "app://knowledge/howto";
+    page.name = "How to";
+    page.description = "A page held in memory";
+    page.mimeType = "text/markdown";
+    page.text = "# Held in memory";
+    MCPResourceRegistry resources (std::vector<ResourceEntry> { page });
+
+    PromptEntry recipe;
+    recipe.name = "app_recipe";
+    recipe.description = "The app's own";
+    recipe.templateBody = "Do the app's thing.";
+    MCPPromptRegistry prompts (std::vector<PromptEntry> { recipe });
+
+    MCPTierEnforcement tier;
+    tier.setAIEnabled (true);
+
+    std::thread::id ranOn;
+    ToolDescriptor probe;
+    probe.name = "where";
+    probe.description = "Says which thread ran it";
+    probe.inputSchema = juce::JSON::parse (R"({"type":"object"})");
+    probe.handler = [&ranOn] (const juce::var&, ChangeRecord*)
+    {
+        ranOn = std::this_thread::get_id();
+        return ToolResult::ok (juce::var ("here"));
+    };
+    tools.registerTool (probe);
+
+    MCPDispatcher dispatcher ({ "spatcore-tests", "0", "" },
+                              tools, records, undo, resources, prompts, tier, log);
+    dispatcher.setHandlerThread (MCPDispatcher::HandlerThread::callerThread);
+    const RequestContext context;
+
+    auto reply = dispatcher.handleRequest (R"({"jsonrpc":"2.0","id":1,"method":"resources/list"})", context);
+    CHECK (reply.contains ("app://knowledge/howto") && ! reply.contains ("wfs://"));
+
+    reply = dispatcher.handleRequest (R"({"jsonrpc":"2.0","id":2,"method":"resources/read",)"
+                                      R"("params":{"uri":"app://knowledge/howto"}})", context);
+    CHECK (reply.contains ("Held in memory"));
+
+    reply = dispatcher.handleRequest (R"({"jsonrpc":"2.0","id":3,"method":"prompts/list"})", context);
+    CHECK (reply.contains ("app_recipe") && ! reply.contains ("session_startup"));
+
+    std::thread::id asker;
+    std::thread worker ([&]
+    {
+        asker = std::this_thread::get_id();
+        reply = dispatcher.handleRequest (R"({"jsonrpc":"2.0","id":4,"method":"tools/call",)"
+                                          R"("params":{"name":"where","arguments":{}}})", context);
+    });
+    worker.join();
+    CHECK (reply.contains ("here") && ! reply.contains ("Tool error"));
+    CHECK (ranOn == asker);
+
+    // The built-in catalogs are still what the default constructors give.
+    MCPPromptRegistry builtIn;
+    CHECK (builtIn.findByName ("session_startup") != nullptr);
 }
 
 //==============================================================================
@@ -16120,6 +16196,7 @@ int main()
         testNetworkJsonNestingScan();
         testMcpRequestGuards();
         testMcpTransportRefusesWhatOnlyABrowserSends();
+        testMcpDispatcherTakesAnAppsCatalogAndRunsOnTheCaller();
 #ifdef SPATCORE_TEST_SOFA_FIXTURE
         testSofaLoaderAndRenderer();
 #endif

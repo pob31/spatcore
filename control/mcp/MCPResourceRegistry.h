@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_core/juce_core.h>
+#include <vector>
 
 namespace spatcore::control::mcp
 {
@@ -16,6 +17,10 @@ struct ResourceEntry
     juce::String description;  // 1–3 sentence hook for the AI
     juce::String mimeType;     // "text/markdown" for everything in v1
     juce::File   file;         // resolved at construction by joining resourcesDir + relative filename
+
+    /** The resource's body, when the app holds it in memory rather than on
+        disk. Non-empty text is served as it is and `file` is not read. */
+    juce::String text;
 };
 
 /** Catalog of MCP knowledge resources, hard-coded to match the table in
@@ -38,6 +43,11 @@ public:
         deployment surfaces visibly rather than silently shrinking the
         resources/list response. */
     explicit MCPResourceRegistry (const juce::File& resourcesDir);
+
+    /** An app's own catalog in place of the WFS knowledge base: the entries
+        as given, in order. An entry with `text` is served from memory; one
+        without is read from its `file`, as the built-in catalog is. */
+    explicit MCPResourceRegistry (std::vector<ResourceEntry> appEntries);
 
     /** Snapshot for resources/list. */
     const std::vector<ResourceEntry>& all() const noexcept { return entries; }

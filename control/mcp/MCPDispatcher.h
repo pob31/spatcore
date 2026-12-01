@@ -64,6 +64,17 @@ public:
         seconds on big projects). Default 5s. */
     void setToolExecutionTimeoutMs (int ms) noexcept { toolTimeoutMs = juce::jmax (250, ms); }
 
+    /** Where tool handlers run. `messageThread`, the default, hops to the
+        JUCE message thread and waits there, as WFS-DIY needs: its handlers
+        read and write a ValueTree only that thread may touch. `callerThread`
+        runs the handler on the HTTP worker that received the request - for an
+        app whose handlers are already safe from any thread (they submit to a
+        queue and read a published snapshot), so a tool call never occupies
+        the message thread, and a window is never stalled while a handler
+        waits on something else. The timeout then belongs to the handler. */
+    enum class HandlerThread { messageThread, callerThread };
+    void setHandlerThread (HandlerThread where) noexcept { handlerThread = where; }
+
 private:
     // ---- JSON-RPC method handlers ---------------------------------------
     juce::String handleInitialize    (const juce::var& id, const juce::var& params);
@@ -103,6 +114,7 @@ private:
 
     std::atomic<bool> initialized { false };  // flips true after `initialize` succeeds
     int toolTimeoutMs = 5000;
+    HandlerThread handlerThread = HandlerThread::messageThread;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MCPDispatcher)
 };

@@ -424,12 +424,15 @@ juce::String MCPDispatcher::handleResourcesRead (const juce::var& id, const juce
     if (entry == nullptr)
         return makeJsonRpcError (id, kInvalidParams, "Unknown resource URI: " + uri);
 
-    if (! entry->file.existsAsFile())
+    // An app may hold a resource's body in memory (MCPResourceRegistry's
+    // app-supplied catalog); only one with no text is read from disk.
+    if (entry->text.isEmpty() && ! entry->file.existsAsFile())
         return makeJsonRpcError (id, kInternalError,
                                  "Resource file missing on disk: " + entry->file.getFullPathName(),
                                  juce::var (entry->uri));
 
-    const juce::String body = entry->file.loadFileAsString();
+    const juce::String body = entry->text.isNotEmpty() ? entry->text
+                                                       : entry->file.loadFileAsString();
 
     auto contentItem = std::make_unique<juce::DynamicObject>();
     contentItem->setProperty ("uri",      entry->uri);
@@ -566,6 +569,26 @@ bool MCPDispatcher::runOnMessageThread (const ToolDescriptor& tool,
         ToolResult result;
         juce::WaitableEvent done;
     };
+
+    // The app's handlers are safe on this worker thread: run them here and
+    // leave the message thread alone (setHandlerThread).
+    if (handlerThread == HandlerThread::callerThread)
+    {
+        spatcore::control::osc::OriginTagScope originScope { spatcore::control::osc::OriginTag::MCP };
+        try
+        {
+            outResult = tool.handler (args, record);
+        }
+        catch (const std::exception& e)
+        {
+            outResult = ToolResult::error ("internal_error", juce::String ("Handler threw: ") + e.what());
+        }
+        catch (...)
+        {
+            outResult = ToolResult::error ("internal_error", "Handler threw unknown exception");
+        }
+        return true;
+    }
 
     auto payload = std::make_shared<Payload>();
     payload->args        = args;

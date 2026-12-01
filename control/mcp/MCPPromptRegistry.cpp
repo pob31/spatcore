@@ -284,6 +284,11 @@ MCPPromptRegistry::MCPPromptRegistry()
     }
 }
 
+MCPPromptRegistry::MCPPromptRegistry (std::vector<PromptEntry> appEntries)
+    : entries (std::move (appEntries))
+{
+}
+
 const PromptEntry* MCPPromptRegistry::findByName (const juce::String& name) const
 {
     for (const auto& e : entries)

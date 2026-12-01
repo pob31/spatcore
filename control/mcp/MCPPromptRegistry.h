@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_core/juce_core.h>
+#include <vector>
 
 namespace spatcore::control::mcp
 {
@@ -36,6 +37,10 @@ class MCPPromptRegistry
 {
 public:
     MCPPromptRegistry();
+
+    /** An app's own prompts in place of the WFS workflow catalog, in order.
+        An empty vector is a server with no prompts. */
+    explicit MCPPromptRegistry (std::vector<PromptEntry> appEntries);
 
     /** Snapshot for prompts/list. */
     const std::vector<PromptEntry>& all() const noexcept { return entries; }
