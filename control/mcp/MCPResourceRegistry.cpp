@@ -186,6 +186,11 @@ MCPResourceRegistry::MCPResourceRegistry (const juce::File& resourcesDir)
     }
 }
 
+MCPResourceRegistry::MCPResourceRegistry (std::vector<ResourceEntry> appEntries)
+    : entries (std::move (appEntries))
+{
+}
+
 const ResourceEntry* MCPResourceRegistry::findByURI (const juce::String& uri) const
 {
     for (const auto& e : entries)
