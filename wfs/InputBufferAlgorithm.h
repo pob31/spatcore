@@ -1,6 +1,7 @@
 #pragma once
 
 #include "InputBufferProcessor.h"
+#include "../rt/AudioThreadStart.h"
 #include "../dsp/OutputLevelDetector.h"
 #include <vector>
 #include <memory>
@@ -75,7 +76,7 @@ public:
         {
             processor->setProcessingEnabled(processingEnabled);
             processor->setWorkgroupCoordinator(workgroupCoordinator);
-            processor->startRealtimeThread (juce::Thread::RealtimeOptions{}
+            spatcore::rt::startAudioThread (*processor, juce::Thread::RealtimeOptions{}
                                                 .withApproximateAudioProcessingTime (blockSize, sampleRate));
         }
     }
@@ -94,7 +95,7 @@ public:
             processor->prepare(sampleRate, blockSize);
             processor->setProcessingEnabled(processingEnabled);
             processor->setWorkgroupCoordinator(workgroupCoordinator);
-            processor->startRealtimeThread (juce::Thread::RealtimeOptions{}
+            spatcore::rt::startAudioThread (*processor, juce::Thread::RealtimeOptions{}
                                                 .withApproximateAudioProcessingTime (blockSize, sampleRate));
         }
 

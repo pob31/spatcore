@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_audio_basics/juce_audio_basics.h>
+#include "../rt/AudioThreadStart.h"
 #include "../rt/LockFreeRingBuffer.h"
 #include "ReverbAlgorithm.h"
 #include "ReverbFDNAlgorithm.h"
@@ -153,7 +154,7 @@ public:
     void startProcessing()
     {
         if (! isThreadRunning())
-            startRealtimeThread (juce::Thread::RealtimeOptions{}
+            spatcore::rt::startAudioThread (*this, juce::Thread::RealtimeOptions{}
                                      .withApproximateAudioProcessingTime (internalBlockSize, sampleRate));
     }
 
@@ -590,7 +591,7 @@ public:
                 stopThread (1000);
             prepareToPlay (sampleRate, currentBlockSize, numNodes);
             if (wasRunning)
-                startRealtimeThread (juce::Thread::RealtimeOptions{}
+                spatcore::rt::startAudioThread (*this, juce::Thread::RealtimeOptions{}
                                          .withApproximateAudioProcessingTime (internalBlockSize, sampleRate));
         }
     }
