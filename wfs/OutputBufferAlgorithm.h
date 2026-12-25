@@ -1,6 +1,7 @@
 #pragma once
 
 #include "OutputBufferProcessor.h"
+#include "../rt/AudioThreadStart.h"
 #include "../rt/SharedInputRingBuffer.h"
 #include "../dsp/LiveSourceLevelDetector.h"
 #include "../dsp/OutputLevelDetector.h"
@@ -242,7 +243,7 @@ public:
         {
             processor->setProcessingEnabled(processingEnabled);
             processor->setWorkgroupCoordinator(workgroupCoordinator);
-            processor->startRealtimeThread (juce::Thread::RealtimeOptions{}
+            spatcore::rt::startAudioThread (*processor, juce::Thread::RealtimeOptions{}
                                                 .withApproximateAudioProcessingTime (blockSize, sampleRate));
         }
 
@@ -283,7 +284,7 @@ public:
             processor->setSharedInputBuffers(sharedInputBuffers);
             processor->setProcessingEnabled(processingEnabled);
             processor->setWorkgroupCoordinator(workgroupCoordinator);
-            processor->startRealtimeThread (juce::Thread::RealtimeOptions{}
+            spatcore::rt::startAudioThread (*processor, juce::Thread::RealtimeOptions{}
                                                 .withApproximateAudioProcessingTime (blockSize, sampleRate));
         }
 

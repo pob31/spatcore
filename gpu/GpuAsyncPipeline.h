@@ -29,6 +29,7 @@
 #include <memory>
 #include <vector>
 
+#include "../rt/AudioThreadStart.h"
 #include "../rt/LockFreeRingBuffer.h"
 #include "WfsGpuBackend.h"
 
@@ -110,7 +111,7 @@ public:
         pumpFailed.store (false, std::memory_order_relaxed);
         lastError.clear();
 
-        startRealtimeThread (juce::Thread::RealtimeOptions {}
+        spatcore::rt::startAudioThread (*this, juce::Thread::RealtimeOptions {}
                                  .withApproximateAudioProcessingTime (blockSize, sampleRate));
 
         readyFlag.store (true, std::memory_order_release);
