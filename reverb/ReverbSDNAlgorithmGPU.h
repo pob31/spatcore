@@ -147,6 +147,12 @@ public:
 
     bool isReady() const noexcept { return ready && pipeline.isReady(); }
     juce::String getLastError() const { return juce::String (lastError); }
+
+    bool hasFailed() const noexcept override { return ! isReady(); }
+    juce::String getFailureReason() const override
+    {
+        return pipeline.hasPumpFailed() ? pipeline.getLastError() : getLastError();
+    }
     juce::String getDeviceName() const { return backend ? juce::String (backend->getDeviceName()) : juce::String(); }
     double getPipelineLatencyMs() const noexcept { return pipeline.getLatencyMs(); }
     int getPipelineDepthBlocks() const noexcept { return pipeline.getDepthBlocks(); }

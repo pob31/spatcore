@@ -129,6 +129,7 @@ public:
         ringsIn.clear();
         ringsOut.clear();
         backend = nullptr;
+        pumpFailed.store (false, std::memory_order_relaxed);
     }
 
     /** Audio thread: queue one block of input (silence for missing channels).
@@ -186,7 +187,9 @@ public:
     }
 
     bool isReady() const noexcept              { return readyFlag.load (std::memory_order_acquire); }
-    bool hasPumpFailed() const noexcept        { return pumpFailed.load (std::memory_order_relaxed); }
+    /** The backend refused a block and the pump has ended: silence from here on,
+        until the owner replaces it. getLastError() then says why. */
+    bool hasPumpFailed() const noexcept        { return pumpFailed.load (std::memory_order_acquire); }
     juce::String getLastError() const          { return lastError; }
     int getDepthBlocks() const noexcept        { return depthBlocks; }
     double getLatencyMs() const noexcept       { return sampleRate > 0.0 ? depthBlocks * 1000.0 * blockSize / sampleRate : 0.0; }
@@ -215,7 +218,10 @@ private:
             {
                 DBG ("Native GPU pipeline: backend launch failed - pump idling. "
                      + juce::String (backend != nullptr ? backend->getLastError() : "no backend"));
-                pumpFailed.store (true, std::memory_order_relaxed);
+                lastError = backend != nullptr ? juce::String (backend->getLastError()) : juce::String ("no backend");
+                if (lastError.isEmpty())
+                    lastError = "the GPU stopped processing";
+                pumpFailed.store (true, std::memory_order_release);   // publishes lastError
                 readyFlag.store (false, std::memory_order_release);
                 return;
             }

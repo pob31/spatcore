@@ -76,6 +76,12 @@ public:
     /** Set a shared thread pool for parallel per-node processing.
         FDN and IR override this; SDN ignores it (inter-node coupling). */
     virtual void setParallelFor (AudioParallelFor*) {}
+
+    /** True once the instance can only produce silence: a GPU that stopped while
+        running, or did not come back from a re-prepare. The engine then puts
+        the CPU implementation in its place. */
+    virtual bool hasFailed() const noexcept { return false; }
+    virtual juce::String getFailureReason() const { return {}; }
 };
 
 //==============================================================================

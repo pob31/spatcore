@@ -109,8 +109,9 @@ public:
         frDelayBuffer.clear();
 
         // Setup output ring buffer + metering buffer
-        outputRingBuffer.setSize(maxBlockSize * 4);
-        meteringRingBuffer.setSize(maxBlockSize * 4);
+        const int ringSize = juce::jmax (maxBlockSize, processingBlockSize) * 4;
+        outputRingBuffer.setSize(ringSize);
+        meteringRingBuffer.setSize(ringSize);
 
         // Initialize HF filters
         for (auto& filter : hfFilters)
@@ -162,12 +163,14 @@ public:
         inputReadPositions.assign(sharedInputBuffers.size(), 0);
     }
 
-    /** Notify this processor that new input data is available. */
-    void notifyInputAvailable(int available)
-    {
-        samplesAvailable.store(available, std::memory_order_release);
-        notify();
-    }
+    /** The number of samples the worker processes at a time, whatever the
+        device's block size. */
+    static constexpr int processingBlockSize = 64;
+
+    /** Wake the worker: input was written to the shared rings. How much there is
+        the worker reads off the rings. It used to be told the size of the
+        device's block, and with blocks under 64 samples that was never enough. */
+    void notifyInputAvailable() { notify(); }
 
     /** Read metering output data (called by OutputMeteringThread). */
     int readMeteringOutput(float* destination, int numSamples)
@@ -267,9 +270,18 @@ public:
     }
 
 private:
+    /** What every input ring still holds for this worker; 0 without inputs. */
+    int inputAvailable() const
+    {
+        const int inputs = juce::jmin (numInputChannels, (int) sharedInputBuffers.size());
+        int available = inputs > 0 ? std::numeric_limits<int>::max() : 0;
+        for (int i = 0; i < inputs; ++i)
+            available = juce::jmin (available, sharedInputBuffers[i]->getAvailableAt (inputReadPositions[i]));
+        return available;
+    }
+
     void run() override
     {
-        const int processingBlockSize = 64; // Internal processing block size
         std::vector<juce::AudioBuffer<float>> inputBlocks;
 
         // Pre-allocate input blocks (one per input channel)
@@ -301,7 +313,7 @@ private:
                 workgroupCoordinator->joinIfChanged(wgToken, wgSeenGeneration);
 
             // Wait for input data from all channels
-            if (samplesAvailable.load(std::memory_order_acquire) < processingBlockSize)
+            if (inputAvailable() < processingBlockSize)
             {
                 wait(1); // Wait 1ms
                 continue;
@@ -317,12 +329,6 @@ private:
                     processingBlockSize);
                 samplesRead = juce::jmin(samplesRead, read);
             }
-
-            // Update available count from this processor's read positions
-            int minAvailable = std::numeric_limits<int>::max();
-            for (int i = 0; i < numInputChannels && i < (int)sharedInputBuffers.size(); ++i)
-                minAvailable = juce::jmin(minAvailable, sharedInputBuffers[i]->getAvailableAt(inputReadPositions[i]));
-            samplesAvailable.store(minAvailable, std::memory_order_release);
 
             if (samplesRead == 0)
                 continue;
@@ -595,7 +601,6 @@ private:
     std::vector<SharedInputRingBuffer*> sharedInputBuffers;  // Pointers to algorithm-owned shared buffers
     std::vector<int> inputReadPositions;                      // Per-consumer read positions
     LockFreeRingBuffer outputRingBuffer;
-    std::atomic<int> samplesAvailable {0};
     std::atomic<bool> processingEnabled {false};
 
     // Metering ring buffer (read by OutputMeteringThread)

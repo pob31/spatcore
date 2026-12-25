@@ -311,6 +311,9 @@ public:
             if (irDeviceId == deviceId)
                 return;
             irDeviceId = deviceId;
+#if WFS_GPU_NATIVE
+            gpuFailure.clear();   // chosen anew
+#endif
         }
 
         if (currentAlgorithmType == IR)
@@ -331,6 +334,9 @@ public:
             if (fdnDeviceId == deviceId)
                 return;
             fdnDeviceId = deviceId;
+#if WFS_GPU_NATIVE
+            gpuFailure.clear();   // chosen anew
+#endif
         }
 
         if (currentAlgorithmType == FDN)
@@ -351,6 +357,9 @@ public:
             if (sdnDeviceId == deviceId)
                 return;
             sdnDeviceId = deviceId;
+#if WFS_GPU_NATIVE
+            gpuFailure.clear();   // chosen anew
+#endif
         }
 
         if (currentAlgorithmType == SDN)
@@ -757,6 +766,10 @@ private:
             if (algorithm)
             {
                 algorithm->processBlock (nodeInputBlock, nodeOutputBlock, numSamples);
+#if WFS_GPU_NATIVE
+                if (algorithm->hasFailed())
+                    replaceFailedGpuAlgorithm (algorithm->getFailureReason());
+#endif
             }
         }
 
@@ -852,6 +865,40 @@ private:
         engineBlockCounter.fetch_add (1, std::memory_order_relaxed);
     }
 
+#if WFS_GPU_NATIVE
+    /** Engine thread. A GPU reverb that stopped is silent for good, so rebuild it
+        through the ordinary backend switch, on the CPU: createXAlgorithm() sees
+        gpuFailure. Its status then reads GpuFallback, with the reason. */
+    void replaceFailedGpuAlgorithm (const juce::String& reason)
+    {
+        auto& request = currentAlgorithmType == IR  ? irBackendChangeRequested
+                      : currentAlgorithmType == SDN ? sdnBackendChangeRequested
+                                                    : fdnBackendChangeRequested;
+
+        // Being replaced already, by this or by a device chosen since: the
+        // failure is the old device's and must not keep the new one from its try.
+        if (request.load (std::memory_order_acquire))
+            return;
+
+        {
+            const juce::SpinLock::ScopedLockType lock (deviceIdLock);
+            gpuFailure = reason.isNotEmpty() ? reason : juce::String ("the GPU stopped processing");
+        }
+
+        request.store (true, std::memory_order_release);
+
+        // Any fade already running picks the request up at its end.
+        int none = FadeNone;
+        fadeState.compare_exchange_strong (none, FadingOut, std::memory_order_acq_rel);
+    }
+
+    juce::String getGpuFailure()
+    {
+        const juce::SpinLock::ScopedLockType lock (deviceIdLock);
+        return gpuFailure;
+    }
+#endif
+
     //==========================================================================
     // Algorithm switching fade
     //==========================================================================
@@ -894,7 +941,14 @@ private:
                     || (sdnBackendChangeRequested.load (std::memory_order_acquire) && effectiveType == SDN);
 
                 if (algoChange)
+                {
                     currentAlgorithmType = newType;
+#if WFS_GPU_NATIVE
+                    // Another algorithm gets its own try at the GPU.
+                    const juce::SpinLock::ScopedLockType lock (deviceIdLock);
+                    gpuFailure.clear();
+#endif
+                }
 
                 if (algoChange || irChange || backendChange)
                 {
@@ -959,7 +1013,12 @@ private:
 #if WFS_GPU_NATIVE
         std::string deviceId;
         { const juce::SpinLock::ScopedLockType lock (deviceIdLock); deviceId = irDeviceId; }
-        if (! deviceId.empty() && deviceId != "cpu")
+        if (const auto failure = getGpuFailure(); failure.isNotEmpty())
+        {
+            setReverbGpuStatusInternal ({ ReverbGpuStatus::GpuFallback, {}, failure, 0.0 });
+            juce::Logger::writeToLog ("GPU IR reverb stopped, using CPU: " + failure);
+        }
+        else if (! deviceId.empty() && deviceId != "cpu")
         {
             auto gpu = std::make_unique<ReverbIRAlgorithmGPU>();
             gpu->setDeviceId (deviceId);
@@ -994,7 +1053,12 @@ private:
 #if WFS_GPU_NATIVE
         std::string deviceId;
         { const juce::SpinLock::ScopedLockType lock (deviceIdLock); deviceId = fdnDeviceId; }
-        if (! deviceId.empty() && deviceId != "cpu")
+        if (const auto failure = getGpuFailure(); failure.isNotEmpty())
+        {
+            setReverbGpuStatusInternal ({ ReverbGpuStatus::GpuFallback, {}, failure, 0.0 });
+            juce::Logger::writeToLog ("GPU FDN reverb stopped, using CPU: " + failure);
+        }
+        else if (! deviceId.empty() && deviceId != "cpu")
         {
             auto gpu = std::make_unique<ReverbFDNAlgorithmGPU>();
             gpu->setDeviceId (deviceId);
@@ -1034,7 +1098,12 @@ private:
 #if WFS_GPU_NATIVE
         std::string deviceId;
         { const juce::SpinLock::ScopedLockType lock (deviceIdLock); deviceId = sdnDeviceId; }
-        if (! deviceId.empty() && deviceId != "cpu")
+        if (const auto failure = getGpuFailure(); failure.isNotEmpty())
+        {
+            setReverbGpuStatusInternal ({ ReverbGpuStatus::GpuFallback, {}, failure, 0.0 });
+            juce::Logger::writeToLog ("GPU SDN reverb stopped, using CPU: " + failure);
+        }
+        else if (! deviceId.empty() && deviceId != "cpu")
         {
             auto gpu = std::make_unique<ReverbSDNAlgorithmGPU>();
             gpu->setDeviceId (deviceId);
@@ -1215,6 +1284,7 @@ private:
     std::atomic<bool> fdnBackendChangeRequested { false };
     std::string sdnDeviceId { "cpu" };
     std::atomic<bool> sdnBackendChangeRequested { false };
+    juce::String gpuFailure;   // why the GPU reverb was replaced; under deviceIdLock
     ReverbGpuStatus reverbGpuStatus;
     mutable juce::SpinLock reverbGpuStatusLock;
 

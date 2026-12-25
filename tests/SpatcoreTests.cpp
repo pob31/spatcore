@@ -152,6 +152,8 @@
 #include "spatcore/gpu/GpuHostWorkPool.h"
 #include "spatcore/rt/AudioParallelFor.h"
 #include "spatcore/dsp/DelayTargetSmoother.h"
+#include "spatcore/wfs/InputBufferAlgorithm.h"
+#include "spatcore/wfs/OutputBufferAlgorithm.h"
 #include "spatcore/dsp/OnePoleSmoother.h"
 #include "spatcore/dsp/FastDecibels.h"
 #include "spatcore/dsp/LfoPhasor.h"
@@ -374,6 +376,118 @@ static std::vector<float> runSmootherSequence()
         t += blockSize;
     }
     return stream;
+}
+
+// A single step after a long rest. The ramp used to last as long as the rest
+// did; with a longest ramp it lasts that long, and neither the step nor the
+// next one after another rest starts with a jump.
+static void testDelayTargetSmootherStepAfterRest()
+{
+    using spatcore::dsp::DelayTargetSmoother;
+    constexpr int block = 256;
+    constexpr double sr = 48000.0;
+
+    for (int window : { 2, 240, 480, 9600 })   // glide 0, 5 ms, 10 ms, 200 ms
+    {
+        DelayTargetSmoother s;
+        const int longest = std::max (window, DelayTargetSmoother::longestRamp (sr));
+        s.prepare (window, DelayTargetSmoother::longestRamp (sr));
+
+        std::int64_t now = 0;
+        float last = 1000.0f, largestStep = 0.0f;
+        const auto run = [&] (float target, std::int64_t samples)
+        {
+            for (const auto end = now + samples; now < end; now += block)
+            {
+                s.observe (target, now);
+                for (int i = 0; i < block; ++i)
+                {
+                    const auto out = s.smoothedAt (now + i);
+                    if (out.gain >= 1.0f)
+                    {
+                        largestStep = std::max (largestStep, std::fabs (out.delay - last));
+                        last = out.delay;
+                    }
+                }
+            }
+        };
+
+        // Under the teleport threshold, so that it glides.
+        const float step = std::min (100.0f, 2.0f * (float) window);
+
+        run (1000.0f, 60 * 48000);
+        largestStep = 0.0f;
+        run (1000.0f + step, longest + window + block);
+        CHECK (std::fabs (last - (1000.0f + step)) < 0.01f);
+
+        // The ramp's own slope, and no more: a jump would be half the step.
+        const float slope = step / (float) longest;
+        CHECK (largestStep < 2.0f * slope + 0.001f);
+
+        run (1000.0f + step, 30 * 48000);
+        largestStep = 0.0f;
+        run (1000.0f, longest + window + block);
+        CHECK (std::fabs (last - 1000.0f) < 0.01f);
+        CHECK (largestStep < 2.0f * slope + 0.001f);
+    }
+
+    // Between the points of a 50 Hz stream the limit changes nothing.
+    DelayTargetSmoother limited, unlimited;
+    limited.prepare (480, DelayTargetSmoother::longestRamp (sr));
+    unlimited.prepare (480);
+    float difference = 0.0f;
+    for (int b = 0; b < 400; ++b)
+    {
+        const float target = 1000.0f + 3.0f * (float) (b / 4);   // a new value every 1024 samples
+        limited.observe (target, (std::int64_t) b * block);
+        unlimited.observe (target, (std::int64_t) b * block);
+        for (int i = 0; b >= 40 && i < block; ++i)
+            difference = std::max (difference, std::fabs (limited.smoothedAt ((std::int64_t) b * block + i).delay
+                                                          - unlimited.smoothedAt ((std::int64_t) b * block + i).delay));
+    }
+    CHECK (difference < 0.01f);
+}
+
+// The CPU renderers play at every device block size, the ones under their own
+// 64-sample block included. The Output Buffer worker was told the size of the
+// device's block as if it were all there was to read, and never started.
+template <typename Algorithm>
+static bool playsAtBlockSize (int block)
+{
+    constexpr double sr = 48000.0;
+    const float delays[1] = { 1.0f }, levels[1] = { 1.0f }, zeros[1] = { 0.0f };
+
+    Algorithm algorithm;
+    algorithm.prepare (1, 1, sr, block, delays, levels, true, zeros, zeros, zeros, zeros);
+
+    juce::AudioBuffer<float> input (1, block), output (1, block);
+    juce::FloatVectorOperations::fill (input.getWritePointer (0), 0.5f, block);
+
+    // Real time, as the workers expect; DC, so a block that plays reads 0.5.
+    bool played = false;
+    const auto start = juce::Time::getMillisecondCounterHiRes();
+    for (int n = 0; ! played && juce::Time::getMillisecondCounterHiRes() - start < 3000.0; ++n)
+    {
+        output.clear();
+        juce::AudioSourceChannelInfo info (&output, 0, block);
+        algorithm.processBlock (info, input, 1, 1);
+        played = std::fabs (output.getSample (0, block - 1) - 0.5f) < 0.01f;
+
+        while (juce::Time::getMillisecondCounterHiRes() - start < n * 1000.0 * block / sr)
+            juce::Thread::yield();
+    }
+
+    algorithm.releaseResources();
+    return played;
+}
+
+static void testRenderersPlayAtSmallBlocks()
+{
+    for (int block : { 16, 32, 48, 64, 256 })
+    {
+        CHECK (playsAtBlockSize<spatcore::wfs::OutputBufferAlgorithm> (block));
+        CHECK (playsAtBlockSize<spatcore::wfs::InputBufferAlgorithm> (block));
+    }
 }
 
 static void testDelayTargetSmootherDeterminism()
@@ -16137,6 +16251,8 @@ int main()
         testAcousticSendMatrixHistoryLength();
         testLockFreeRingBuffer();
         testDelayTargetSmootherDeterminism();
+        testDelayTargetSmootherStepAfterRest();
+        testRenderersPlayAtSmallBlocks();
         testRtSnapshot();
         testRtTripleBuffer();
         testOnePoleSmoother();

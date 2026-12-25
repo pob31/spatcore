@@ -64,7 +64,7 @@ public:
             src.writePos = 0;
             for (auto* ear : { &src.left, &src.right })
             {
-                ear->delaySmoother.prepare (smootherWindow);
+                ear->delaySmoother.prepare (smootherWindow, spatcore::dsp::DelayTargetSmoother::longestRamp (sampleRate));
                 ear->airShelf.prepare (sampleRate);
             }
         }

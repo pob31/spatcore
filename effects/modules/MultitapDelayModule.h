@@ -212,7 +212,7 @@ public:
 
         for (int k = 0; k < kMaxTaps; ++k)
         {
-            tapSmoother[k].prepare (runningWindow);
+            prepareTapSmoother (k, runningWindow);
             tapGain[k].snap (tapGain[k].getTarget());
         }
 
@@ -303,7 +303,7 @@ public:
 
             runningWindow = pendingWindow;
             for (int k = 0; k < kMaxTaps; ++k)
-                tapSmoother[k].prepare (runningWindow);
+                prepareTapSmoother (k, runningWindow);
 
             fbFrom = fbTo = fbPending;
             fbBlend.snap (1.0f);
@@ -679,9 +679,17 @@ private:
         }
 
         for (int k = 0; k < kMaxTaps; ++k)
-            tapSmoother[k].prepare (pendingWindow);
+            prepareTapSmoother (k, pendingWindow);
 
         runningWindow = pendingWindow;
+    }
+
+    /** A tap time arrives as it was set, so the ramp to it is limited: a glide
+        lasts the Glide time, or 100 ms if that is longer, and not as long as
+        the tap had been still. */
+    void prepareTapSmoother (int k, int window) noexcept
+    {
+        tapSmoother[k].prepare (window, static_cast<int> (100.0f * samplesPerMs));
     }
 
     /** Stores the glide in MILLISECONDS as well as samples, so prepare() can

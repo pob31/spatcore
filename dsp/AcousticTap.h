@@ -31,7 +31,7 @@ struct AcousticTapCell
     /** Call once per sample-rate change, before any processing. */
     void prepare (double sampleRate, int smoothingWindowSamples)
     {
-        smoother.prepare (smoothingWindowSamples);
+        smoother.prepare (smoothingWindowSamples, DelayTargetSmoother::longestRamp (sampleRate));
         shelf.prepare (sampleRate);
         shelf.setGainDb (0.0f);
         shelfEngaged = false;

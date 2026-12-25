@@ -78,7 +78,7 @@ public:
             {
                 ear->delayLine.assign ((size_t) delayLineLength, 0.0f);
                 ear->writePos = 0;
-                ear->delaySmoother.prepare (smootherWindow);
+                ear->delaySmoother.prepare (smootherWindow, spatcore::dsp::DelayTargetSmoother::longestRamp (sampleRate));
                 ear->airShelf.prepare (sampleRate);
                 ear->prevGain = 0.0f;
                 ear->gainInit = false;

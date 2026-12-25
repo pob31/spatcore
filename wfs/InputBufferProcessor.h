@@ -88,11 +88,14 @@ public:
         frWritePosition = 0;
 
         // Setup input ring buffer - make it 4x block size for safety
-        inputRingBuffer.setSize(maxBlockSize * 4);
+        // (of the worker's own 64-sample block when the device's is smaller: a
+        // 16-sample device made a ring that never held one)
+        const int ringSize = juce::jmax (maxBlockSize, 64) * 4;
+        inputRingBuffer.setSize(ringSize);
 
         // Setup output ring buffers for each output channel
         for (auto& outputBuffer : outputBuffers)
-            outputBuffer->setSize(maxBlockSize * 4);
+            outputBuffer->setSize(ringSize);
 
         // Initialize HF filters
         for (auto& filter : hfFilters)
