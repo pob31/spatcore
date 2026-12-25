@@ -2647,6 +2647,12 @@ static void testTrackingPositionFilterRefusesNonFinite()
     }
 }
 
+#if JUCE_MAC
+// JUCE's own main() calls this for an app; a console program has to. Without an
+// NSApplication, runDispatchLoop() returns at once and no timer ever fires.
+namespace juce { extern void initialiseNSApplication(); }
+#endif
+
 static void testTrackingIngestQueueDropsNonFinite()
 {
     using spatcore::control::osc::TrackingIngestQueue;
@@ -2655,6 +2661,9 @@ static void testTrackingIngestQueueDropsNonFinite()
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float inf = std::numeric_limits<float>::infinity();
 
+   #if JUCE_MAC
+    juce::initialiseNSApplication();
+   #endif
     juce::ScopedJuceInitialiser_GUI messageThread;   // the drain is a juce::Timer
 
     std::vector<TrackingUpdate> applied;
