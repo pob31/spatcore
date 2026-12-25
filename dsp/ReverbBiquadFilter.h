@@ -65,7 +65,7 @@ public:
     {
         newFreq = std::max (20.0f, std::min (newFreq, 20000.0f));
         newQ    = std::max (0.1f, std::min (newQ, 20.0f));
-        newSlope = std::max (0.1f, std::min (newSlope, 20.0f));
+        newSlope = std::max (0.1f, std::min (newSlope, 1.0f));
         newGainDb = std::max (-24.0f, std::min (newGainDb, 24.0f));
         newShape = std::max (0, std::min (newShape, 6));
 
@@ -100,10 +100,14 @@ public:
         3 Peak, 4 HighShelf, 5 HighCut, 6 BandPass), not the Output EQ's.
 
         The same clamps setParameters() applies are applied here (freq
-        20..20000, q 0.1..20, slope 0.1..20, gainDb -24..24, shape 0..6), so a
+        20..20000, q 0.1..20, slope 0.1..1, gainDb -24..24, shape 0..6), so a
         caller passing raw parameter values agrees with the audio path. The
         clamps are idempotent, so routing already-clamped members back through
         is a no-op.
+
+        Slope stops at 1, the steepest a shelf goes without overshoot. Above it
+        the cookbook's square root turns negative once the gain is large enough
+        (S = 10 at 12 dB, S = 2 at 24 dB) and every coefficient is NaN.
 
         Returns identity coefficients with active == false for shape 0 (OFF)
         or a non-positive sample rate.
@@ -115,7 +119,7 @@ public:
     {
         freqHz = std::max (20.0f,  std::min (freqHz, 20000.0f));
         q      = std::max (0.1f,   std::min (q,      20.0f));
-        slope  = std::max (0.1f,   std::min (slope,  20.0f));
+        slope  = std::max (0.1f,   std::min (slope,  1.0f));
         gainDb = std::max (-24.0f, std::min (gainDb, 24.0f));
         shape  = std::max (0, std::min (shape, 6));
 
@@ -257,6 +261,12 @@ public:
 
         for (int i = 0; i < numSamples; ++i)
             samples[i] = processSample (samples[i]);
+
+        // A non-finite sample or coefficient leaves the delay elements NaN for
+        // ever, whatever arrives next: the band stays dead, and everything it
+        // feeds with it, until the device restarts. Start it again from rest.
+        if (! std::isfinite (y1) || ! std::isfinite (x1))
+            reset();
     }
 
 private:

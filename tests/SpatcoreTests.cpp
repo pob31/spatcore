@@ -2536,6 +2536,115 @@ static void testOscIngestQueueTakesABurst()
     }
 }
 
+// What survives coalescing drains in the order it arrived - a start command
+// after the destination sent ahead of it - and an address with a sub-index
+// (an EQ band) coalesces per sub-index.
+static void testOscIngestQueueKeepsArrivalOrder()
+{
+    using spatcore::control::osc::OSCIngestQueue;
+    using spatcore::control::osc::ConnectionMode;
+
+    juce::ScopedJuceInitialiser_GUI messageThread;   // the drain is a juce::Timer
+
+    // <address> ,<types> <one 32-bit big-endian word per type>
+    const auto message = [] (const char* address, const char* types, std::vector<int> words)
+    {
+        juce::MemoryOutputStream out;
+        const auto text = [&out] (const juce::String& s)
+        {
+            out.write (s.toRawUTF8(), (size_t) s.length());
+            out.writeRepeatedByte (0, (size_t) (4 - s.length() % 4));
+        };
+        text (address);
+        text ("," + juce::String (types));
+        for (int w : words)
+            out.writeIntBigEndian (w);
+        return out.getMemoryBlock();
+    };
+
+    OSCIngestQueue::Classifier classifier;
+    classifier.rules = { { "/in/", true } };
+    classifier.subIndexedAddresses = { "/in/band" };
+    classifier.barrierAddresses = { "/in/start" };
+    OSCIngestQueue queue (std::move (classifier));
+    queue.setMaxItemsPerTick (1000);
+
+    // Each dispatch is noted as "<address> <last word>".
+    juce::StringArray seen;
+    queue.setDispatch ([&seen] (const juce::MemoryBlock& d, const juce::String&, int, ConnectionMode)
+                       {
+                           const auto* bytes = static_cast<const char*> (d.getData());
+                           seen.add (juce::String (bytes) + " " + juce::String (
+                               (int) juce::ByteOrder::bigEndianInt (bytes + d.getSize() - 4)));
+                       });
+    const auto push = [&queue] (juce::MemoryBlock d) { queue.push (std::move (d), "127.0.0.1", 9000, ConnectionMode::UDP); };
+
+    for (int channel = 1; channel <= 64; ++channel)
+    {
+        seen.clear();
+        for (const char* address : { "/in/x", "/in/y", "/in/duration", "/in/start" })
+            push (message (address, "ii", { channel, 7 }));
+        queue.drainNow();
+        CHECK (seen.joinIntoString (",") == "/in/x 7,/in/y 7,/in/duration 7,/in/start 7");
+    }
+
+    // Newest wins, in the newest one's place.
+    seen.clear();
+    push (message ("/in/x", "ii", { 1, 1 }));
+    push (message ("/in/y", "ii", { 1, 2 }));
+    push (message ("/in/x", "ii", { 1, 3 }));
+    queue.drainNow();
+    CHECK (seen.joinIntoString (",") == "/in/y 2,/in/x 3");
+
+    // Two bands of one channel are two values; two writes to one band are one.
+    seen.clear();
+    push (message ("/in/band", "iii", { 1, 2, 10 }));
+    push (message ("/in/band", "iii", { 1, 5, 20 }));
+    push (message ("/in/band", "iii", { 1, 5, 30 }));
+    queue.drainNow();
+    CHECK (seen.joinIntoString (",") == "/in/band 10,/in/band 30");
+
+    // A band that is not an int32 cannot be keyed: every one of them arrives.
+    // So does a message cut short where the band should be.
+    seen.clear();
+    push (message ("/in/band", "ifi", { 1, 0x40000000, 10 }));
+    push (message ("/in/band", "ifi", { 1, 0x40000000, 20 }));
+    push (message ("/in/band", "ii",  { 1 }));
+    queue.drainNow();
+    CHECK (seen.size() == 3);
+
+    // The next destination, sent right behind a start, leaves the start its own;
+    // behind the barrier the newest wins again.
+    seen.clear();
+    push (message ("/in/x",     "ii", { 1, 2 }));
+    push (message ("/in/start", "ii", { 1, 0 }));
+    push (message ("/in/x",     "ii", { 1, 5 }));
+    push (message ("/in/x",     "ii", { 1, 6 }));
+    queue.drainNow();
+    CHECK (seen.joinIntoString (",") == "/in/x 2,/in/start 0,/in/x 6");
+
+    // Drained up to the barrier only, the value behind it is still replaceable.
+    seen.clear();
+    push (message ("/in/x",     "ii", { 1, 2 }));
+    push (message ("/in/start", "ii", { 1, 0 }));
+    push (message ("/in/x",     "ii", { 1, 5 }));
+    queue.setMaxItemsPerTick (1);
+    queue.drainNow();
+    push (message ("/in/x",     "ii", { 1, 6 }));
+    queue.setMaxItemsPerTick (1000);
+    queue.drainNow();
+    CHECK (seen.joinIntoString (",") == "/in/x 2,/in/start 0,/in/x 6");
+
+    // One order for both paths: a message no rule matches takes the FIFO, and
+    // comes out between the values it was sent between.
+    seen.clear();
+    push (message ("/in/x",  "ii", { 1, 1 }));
+    push (message ("/other", "i",  { 2 }));
+    push (message ("/in/y",  "ii", { 1, 3 }));
+    queue.drainNow();
+    CHECK (seen.joinIntoString (",") == "/in/x 1,/other 2,/in/y 3");
+}
+
 // The receiver asks its system for room for a burst: at least the 64 KB JUCE
 // gives a socket, and the 4 MB asked for where the system grants it.
 static void testOscReceiverAsksForRoom()
@@ -3364,6 +3473,50 @@ static void testBiquadCoefficientsMatchAudioPath()
         CHECK (bitEqualFloat (wild.a1, clamped.a1));
         CHECK (bitEqualFloat (wild.a2, clamped.a2));
     }
+}
+
+//==============================================================================
+// A shelf stays finite at any slope and gain a caller can pass, and a band that
+// was handed a NaN sample plays again on the next block.
+template <typename Filter>
+static void checkShelvesStayFinite (int lowShelf, int highShelf)
+{
+    for (int shape : { lowShelf, highShelf })
+        for (float slope : { 0.1f, 0.7f, 1.0f, 2.0f, 10.0f, 20.0f, 1.0e6f })
+            for (float gainDb : { -24.0f, -12.0f, 12.0f, 24.0f })
+            {
+                Filter filter;
+                filter.prepare (48000.0);
+                filter.setParameters (shape, 200.0f, gainDb, 0.7f, slope);
+
+                bool finite = true;
+                for (int block = 0; block < 40; ++block)
+                {
+                    float samples[256];
+                    for (int i = 0; i < 256; ++i)
+                        samples[i] = 0.1f * std::sin (0.05f * (float) (block * 256 + i));
+                    filter.processBlock (samples, 256);
+                    for (float s : samples)
+                        finite = finite && std::isfinite (s) && std::fabs (s) < 4.0f;
+                }
+                CHECK (finite);
+            }
+
+    Filter filter;
+    filter.prepare (48000.0);
+    filter.setParameters (lowShelf, 200.0f, 6.0f, 0.7f, 0.7f);
+    float bad[4] = { 0.1f, std::numeric_limits<float>::quiet_NaN(), 0.1f, 0.1f };
+    filter.processBlock (bad, 4);
+    float good[4] = { 0.1f, 0.1f, 0.1f, 0.1f };
+    filter.processBlock (good, 4);
+    for (float s : good)
+        CHECK (std::isfinite (s));
+}
+
+static void testShelvesStayFinite()
+{
+    checkShelvesStayFinite<spatcore::dsp::OutputEQBiquadFilter> (2, 5);
+    checkShelvesStayFinite<spatcore::dsp::ReverbBiquadFilter>   (2, 4);
 }
 
 //==============================================================================
@@ -16095,6 +16248,7 @@ int main()
         testMultiChannelEQBankEquivalence();
         testBiquadCoefficientsMatchAudioPath();
         testBiquadMagnitudeResponse();
+        testShelvesStayFinite();
         testBiquadGoldenCoefficients();
         testOutputEQProcessorNeutrality();
         testHardwareIndexMapContiguous();
@@ -16131,6 +16285,7 @@ int main()
             testMcpDispatcherRefusesDeepNesting();
             testTrackingIngestQueueDropsNonFinite();
             testOscIngestQueueTakesABurst();
+            testOscIngestQueueKeepsArrivalOrder();
             testOscReceiverAsksForRoom();
         }
     }

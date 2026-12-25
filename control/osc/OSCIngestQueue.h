@@ -8,8 +8,10 @@
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <map>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace spatcore::control::osc
@@ -33,6 +35,10 @@ namespace spatcore::control::osc
  * Both protect against the failure mode where each UDP packet creates
  * a `juce::MessageManager::callAsync` lambda holding a MemoryBlock +
  * String, the queue grows unboundedly under flood, and the GUI freezes.
+ *
+ * Everything drains in one order, the order of arrival - a coalesced value
+ * at its newest arrival - so a command never overtakes the values sent
+ * ahead of it, whichever of the two paths each took.
  *
  * The queue owns only the generic machinery (coalesce map + bounded
  * FIFO + timed drain + OSC 1.0 wire parsing). WHICH addresses coalesce
@@ -83,6 +89,19 @@ public:
          *  two different edits. They take the FIFO path, in arrival
          *  order. */
         std::vector<juce::String> bypassAddresses;
+
+        /** Exact addresses, under a per-channel prefix, whose SECOND
+         *  argument is a sub-index (an EQ band): the key is
+         *  "<address>|<channel>|<index>", so quick writes to two bands of
+         *  one channel both survive. A message whose second argument is
+         *  not an int32 takes the FIFO path. */
+        std::vector<juce::String> subIndexedAddresses;
+
+        /** Exact addresses of commands that READ values (a start). What is
+         *  queued when one arrives stays queued: a later write to the same
+         *  key waits behind the command instead of replacing the value the
+         *  command was sent to use. */
+        std::vector<juce::String> barrierAddresses;
     };
 
     using DispatchFn = std::function<void (const juce::MemoryBlock& data,
@@ -146,6 +165,7 @@ private:
         juce::String      senderIP;
         int               port = 0;
         ConnectionMode    transport = ConnectionMode::UDP;
+        juce::String      key;   // coalesce key; empty for a FIFO item
     };
 
     /** Precomputed byte-comparable form of a CoalesceRule (built once
@@ -166,16 +186,24 @@ private:
     bool tryClassify (const char* data, int dataSize,
                       juce::String& outKey) const;
 
+    /** Whether the datagram's address is exactly one of these. */
+    static bool addressIsOneOf (const std::vector<std::string>& addresses,
+                                const char* data, int dataSize) noexcept;
+
     void timerCallback() override;
     void drainBatch();
 
     std::vector<Rule>        rules;
     std::vector<std::string> bypassAddresses;
+    std::vector<std::string> subIndexedAddresses;
+    std::vector<std::string> barrierAddresses;
     bool                     digitAfterPrefixBypasses = true;
 
     juce::CriticalSection                            lock;
-    std::unordered_map<juce::String, IngestItem>     coalesced;
-    std::deque<IngestItem>                           fifo;
+    std::map<uint64_t, IngestItem>                   coalesced;       // by arrival
+    std::unordered_map<juce::String, uint64_t>       coalescedByKey;  // key -> the arrival a newer value replaces
+    std::deque<std::pair<uint64_t, IngestItem>>      fifo;            // with its arrival
+    uint64_t                                         nextArrival = 0;
 
     std::atomic<uint64_t> droppedTotal     { 0 };
     std::atomic<uint64_t> coalescedTotal   { 0 };
