@@ -1980,6 +1980,46 @@ namespace
     }
 }
 
+// A child the target lacks is appended through the same validator the merged
+// ones pass, at every depth, and keeps its order and its duplicates.
+static void testXmlPersistenceValidatesAppendedNodes()
+{
+    using spatcore::control::state::XmlPersistence;
+
+    const juce::Identifier level ("level"), item ("Item"), sub ("Sub");
+    XmlPersistence::Options options;
+    options.idProperty = "id";
+    options.propertyValidator = [level] (const juce::Identifier& name, const juce::var& v) -> std::optional<juce::var>
+    {
+        if (name == level && (double) v > 1.0)
+            return std::nullopt;
+        return v;
+    };
+    const XmlPersistence persistence (options);
+
+    juce::ValueTree source ("Root"), target ("Root");
+    juce::ValueTree good (item), bad (item), nested (sub), nestedBad (sub);
+    good.setProperty (level, 0.5, nullptr);
+    bad.setProperty (level, 40.0, nullptr);
+    bad.setProperty ("name", "kept", nullptr);
+    nested.setProperty (level, 0.25, nullptr);
+    nestedBad.setProperty (level, 99.0, nullptr);
+    bad.appendChild (nested, nullptr);
+    bad.appendChild (nestedBad, nullptr);
+    source.appendChild (good, nullptr);
+    source.appendChild (bad, nullptr);
+
+    persistence.mergeTreeRecursive (target, source, nullptr);
+
+    CHECK (target.getNumChildren() == 2);
+    CHECK ((double) target.getChild (0).getProperty (level) == 0.5);
+    CHECK (! target.getChild (1).hasProperty (level));
+    CHECK (target.getChild (1).getProperty ("name").toString() == "kept");
+    CHECK (target.getChild (1).getNumChildren() == 2);
+    CHECK ((double) target.getChild (1).getChild (0).getProperty (level) == 0.25);
+    CHECK (! target.getChild (1).getChild (1).hasProperty (level));
+}
+
 static void testXmlPersistenceSavesWholeFilesOnly()
 {
     using spatcore::control::state::XmlPersistence;
@@ -16238,6 +16278,7 @@ int main()
         testOscBundleDepthCap();
         testTreeParameterStoreInterceptorRefuses();
         testXmlPersistenceSavesWholeFilesOnly();
+        testXmlPersistenceValidatesAppendedNodes();
         testRtThreadPriority();
         testGpuHostWorkPoolDeterminism();
         testGpuHostWorkPoolCrossGenBarrier();

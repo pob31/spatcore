@@ -160,11 +160,14 @@ public:
      *  and children absent from source. Children carrying the id property
      *  are matched by type AND id; id-less children are matched by type and
      *  ordinal position among same-type id-less siblings. Unmatched source
-     *  children are appended as copies. */
+     *  children are appended as copies, their properties passed through the
+     *  validator like merged ones; a rejected one is left out. */
     void mergeTreeRecursive (juce::ValueTree& target, const juce::ValueTree& source,
                              juce::UndoManager* undoManager) const;
 
 private:
+    juce::ValueTree validatedCopy (const juce::ValueTree& source) const;
+
     Options options;
 };
 
