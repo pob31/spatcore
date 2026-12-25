@@ -203,6 +203,16 @@ void XmlPersistence::mergeProperties (juce::ValueTree& target, const juce::Value
     }
 }
 
+juce::ValueTree XmlPersistence::validatedCopy (const juce::ValueTree& source) const
+{
+    // Built detached, so a listener on the target sees one finished node.
+    juce::ValueTree copy (source.getType());
+    mergeProperties (copy, source, nullptr);
+    for (int i = 0; i < source.getNumChildren(); ++i)
+        copy.appendChild (validatedCopy (source.getChild (i)), nullptr);
+    return copy;
+}
+
 void XmlPersistence::mergeTreeRecursive (juce::ValueTree& target, const juce::ValueTree& source,
                                          juce::UndoManager* undoManager) const
 {
@@ -275,7 +285,7 @@ void XmlPersistence::mergeTreeRecursive (juce::ValueTree& target, const juce::Va
         else
         {
             // Child doesn't exist in target - add it (new section in file)
-            target.appendChild (sourceChild.createCopy(), undoManager);
+            target.appendChild (validatedCopy (sourceChild), undoManager);
         }
     }
 }

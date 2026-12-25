@@ -43,6 +43,13 @@ namespace spatcore::dsp {
  *   prepare(windowSamples) once on init / sample-rate change.
  *   observe(rawDelaySamples, blockStartSample) once at the top of each block.
  *   smoothedAt(sampleIndex) per sample inside the hot loop.
+ *
+ * Steps after a rest: a ramp lasts as long as the previous value did, which is
+ * right between the points of a stream and wrong for a single change - a delay
+ * that sat still for five minutes took five minutes to reach its new value.
+ * An owner whose targets come unsmoothed gives prepare() a longest ramp. The
+ * WFS processors do not: their targets arrive as a dense series already, and
+ * the GPU kernels carry this arithmetic verbatim, without the limit.
  */
 class DelayTargetSmoother
 {
@@ -55,9 +62,12 @@ public:
 
     /** Set the smoothing window (in samples) and reset state.
      *  teleportThreshold defaults to 3 x W (e.g. ~30 ms at 10 ms W) and can
-     *  be tuned by callers before calling prepare() if needed. */
-    void prepare (int windowSamples)
+     *  be tuned by callers before calling prepare() if needed.
+     *  maxRampSamples limits a ramp's length (never below the window); 0 is no
+     *  limit - see "Steps after a rest" above, and longestRamp(). */
+    void prepare (int windowSamples, int maxRampSamples = 0)
     {
+        maxRampSamples_  = std::max (0, maxRampSamples);
         windowSamples_   = std::max (2, windowSamples);
         halfWindow_      = windowSamples_ / 2;
         invWindow_       = 1.0f / static_cast<float> (windowSamples_);
@@ -65,6 +75,11 @@ public:
         teleportThreshold_ = 3.0f * static_cast<float> (windowSamples_);
         reset();
     }
+
+    /** The longest ramp for unsmoothed targets: 100 ms. Longer than the gaps of
+     *  any update stream they come in (20 Hz and up), so a stream still
+     *  joins up. */
+    static int longestRamp (double sampleRate) { return static_cast<int> (sampleRate * 0.1); }
 
     /** Forget all history. Next observe() becomes the new bootstrap point. */
     void reset()
@@ -151,7 +166,20 @@ public:
 
         // Adaptive duration: the next ramp takes about as long as the just-ended one.
         // Clamp to a sane minimum so degenerate timing never divides by zero.
-        const std::int64_t newDuration = std::max<std::int64_t> (elapsedSinceLast, windowSamples_);
+        std::int64_t newDuration = std::max<std::int64_t> (elapsedSinceLast, windowSamples_);
+
+        if (maxRampSamples_ > 0)
+        {
+            newDuration = std::min<std::int64_t> (newDuration, std::max (maxRampSamples_, windowSamples_));
+
+            // The transition starts at V_j - s_prev * W/2, which is where the
+            // output is only if the last ramp ran up to this point. A limited
+            // one ends early, and its slope would then start this transition
+            // with a jump, a click of up to half the last change. The slope
+            // that starts it from the output as it stands is 0 after a rest,
+            // and the last ramp's own while that is still running.
+            currentSlope_ = (currentPosition - evaluateSmoothed (sampleIndex)) * 2.0f * invWindow_;
+        }
 
         prevSlope_           = currentSlope_;
         rampStartValue_      = currentPosition;
@@ -266,6 +294,7 @@ private:
     // Configuration
     int   windowSamples_     = 480;        // W — set by prepare()
     int   halfWindow_        = 240;        // W/2
+    int   maxRampSamples_    = 0;          // 0 = no limit
     float invWindow_         = 1.0f / 480.0f;
     float invTwoWindow_      = 0.5f / 480.0f;
     float teleportThreshold_ = 3.0f * 480.0f;

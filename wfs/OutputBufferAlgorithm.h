@@ -218,7 +218,7 @@ public:
         for (int i = 0; i < numInputs; ++i)
         {
             auto buf = std::make_unique<SharedInputRingBuffer>();
-            buf->setSize(blockSize * 4);
+            buf->setSize(juce::jmax(blockSize, OutputBufferProcessor::processingBlockSize) * 4);
             sharedInputBuffers.push_back(std::move(buf));
         }
 
@@ -273,7 +273,7 @@ public:
         for (auto& buf : sharedInputBuffers)
         {
             buf->reset();
-            buf->setSize(blockSize * 4);
+            buf->setSize(juce::jmax(blockSize, OutputBufferProcessor::processingBlockSize) * 4);
         }
 
         // Re-prepare and restart output processors
@@ -347,7 +347,7 @@ public:
 
         // Notify all output processor threads
         for (auto& processor : outputProcessors)
-            processor->notifyInputAvailable(numSamples);
+            processor->notifyInputAvailable();
 
         // Clear output buffer
         bufferToFill.clearActiveBufferRegion();

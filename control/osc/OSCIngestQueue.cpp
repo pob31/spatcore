@@ -27,6 +27,14 @@ OSCIngestQueue::OSCIngestQueue (Classifier classifierIn)
         if (address.isNotEmpty())
             bypassAddresses.push_back (address.toStdString());
 
+    for (const auto& address : classifierIn.subIndexedAddresses)
+        if (address.isNotEmpty())
+            subIndexedAddresses.push_back (address.toStdString());
+
+    for (const auto& address : classifierIn.barrierAddresses)
+        if (address.isNotEmpty())
+            barrierAddresses.push_back (address.toStdString());
+
     // Drain at a fixed cadence on the MessageManager thread. This
     // guarantees the GUI gets idle slices between batches, which
     // callAsync-on-demand draining cannot (each call piles onto the MM
@@ -53,6 +61,25 @@ namespace
 {
     // Round up to next 4-byte boundary (OSC alignment).
     inline int alignTo4 (int v) noexcept { return (v + 3) & ~3; }
+
+    inline int readBigEndianInt32 (const char* p) noexcept
+    {
+        const uint32_t bits = (static_cast<uint32_t> (static_cast<uint8_t> (p[0])) << 24)
+                            | (static_cast<uint32_t> (static_cast<uint8_t> (p[1])) << 16)
+                            | (static_cast<uint32_t> (static_cast<uint8_t> (p[2])) <<  8)
+                            |  static_cast<uint32_t> (static_cast<uint8_t> (p[3]));
+        return static_cast<int32_t> (bits);
+    }
+}
+
+bool OSCIngestQueue::addressIsOneOf (const std::vector<std::string>& addresses,
+                                      const char* data, int dataSize) noexcept
+{
+    // The terminating null is compared too, so a longer address is no match.
+    for (const auto& a : addresses)
+        if (static_cast<int> (a.size()) < dataSize && std::memcmp (data, a.c_str(), a.size() + 1) == 0)
+            return true;
+    return false;
 }
 
 bool OSCIngestQueue::tryClassify (const char* data, int dataSize,
@@ -69,9 +96,8 @@ bool OSCIngestQueue::tryClassify (const char* data, int dataSize,
         return false;
 
     // Addresses the app keeps in arrival order go through the FIFO.
-    for (const auto& b : bypassAddresses)
-        if (addrEnd == static_cast<int> (b.size()) && std::memcmp (data, b.data(), b.size()) == 0)
-            return false;
+    if (addressIsOneOf (bypassAddresses, data, dataSize))
+        return false;
 
     // Match against the injected prefix set.
     const Rule* matched = nullptr;
@@ -128,17 +154,21 @@ bool OSCIngestQueue::tryClassify (const char* data, int dataSize,
     if (argStart + 4 > dataSize)
         return false;
 
-    // Big-endian int32.
-    const uint32_t bits = (static_cast<uint8_t> (data[argStart    ]) << 24)
-                        | (static_cast<uint8_t> (data[argStart + 1]) << 16)
-                        | (static_cast<uint8_t> (data[argStart + 2]) <<  8)
-                        | (static_cast<uint8_t> (data[argStart + 3]));
-    const int channelId = static_cast<int32_t> (bits);
+    const int channelId = readBigEndianInt32 (data + argStart);
+
+    const bool hasSubIndex = addressIsOneOf (subIndexedAddresses, data, dataSize);
+
+    // The sub-index is the second argument; the first took four bytes.
+    if (hasSubIndex && (typeTagStart + 2 >= tagEnd || data[typeTagStart + 2] != 'i'
+                        || argStart + 8 > dataSize))
+        return false;
 
     juce::String addr = safeStringFromBytes (data, addrEnd);
     if (addr.isEmpty())
         return false;
     outKey = addr + "|" + juce::String (channelId);
+    if (hasSubIndex)
+        outKey += "|" + juce::String (readBigEndianInt32 (data + argStart + 4));
     return true;
 }
 
@@ -152,14 +182,23 @@ void OSCIngestQueue::push (juce::MemoryBlock data,
         static_cast<const char*> (data.getData()),
         static_cast<int> (data.getSize()),
         coalesceKey);
+    const bool isBarrier = addressIsOneOf (barrierAddresses,
+                                           static_cast<const char*> (data.getData()),
+                                           static_cast<int> (data.getSize()));
 
     {
         const juce::ScopedLock sl (lock);
 
+        // The values stay where they are in the queue; only the way to
+        // replace them goes.
+        if (isBarrier)
+            coalescedByKey.clear();
+
         if (coalesceable)
         {
-            if (coalesced.size() >= kCoalesceCap
-                && coalesced.find (coalesceKey) == coalesced.end())
+            const auto existing = coalescedByKey.find (coalesceKey);
+
+            if (coalesced.size() >= kCoalesceCap && existing == coalescedByKey.end())
             {
                 droppedTotal.fetch_add (1, std::memory_order_relaxed);
                 ++droppedSinceLastReport;
@@ -167,17 +206,26 @@ void OSCIngestQueue::push (juce::MemoryBlock data,
                 return;
             }
 
-            // Newest-wins. Replace any existing entry for this key.
-            const auto inserted = coalesced.find (coalesceKey);
-            if (inserted != coalesced.end())
+            // Newest-wins, in the newest one's place in the order.
+            const uint64_t arrival = nextArrival++;
+            if (existing != coalescedByKey.end())
+            {
                 coalescedTotal.fetch_add (1, std::memory_order_relaxed);
+                coalesced.erase (existing->second);
+                existing->second = arrival;
+            }
+            else
+            {
+                coalescedByKey.emplace (coalesceKey, arrival);
+            }
 
             IngestItem item;
             item.data      = std::move (data);
             item.senderIP  = std::move (senderIP);
             item.port      = port;
             item.transport = transport;
-            coalesced[std::move (coalesceKey)] = std::move (item);
+            item.key       = std::move (coalesceKey);
+            coalesced.emplace (arrival, std::move (item));
         }
         else
         {
@@ -194,7 +242,7 @@ void OSCIngestQueue::push (juce::MemoryBlock data,
             item.senderIP  = std::move (senderIP);
             item.port      = port;
             item.transport = transport;
-            fifo.push_back (std::move (item));
+            fifo.emplace_back (nextArrival++, std::move (item));
         }
     }
 
@@ -240,16 +288,20 @@ void OSCIngestQueue::drainBatch()
         {
             const juce::ScopedLock sl (lock);
 
-            // FIFO first (events / bundles are order-sensitive), then the
-            // coalesced latest values, whose order does not matter.
-            if (! fifo.empty())
+            // The oldest arrival of the two.
+            const auto it = coalesced.begin();
+            if (! fifo.empty() && (it == coalesced.end() || fifo.front().first < it->first))
             {
-                item = std::move (fifo.front());
+                item = std::move (fifo.front().second);
                 fifo.pop_front();
             }
-            else if (! coalesced.empty())
+            else if (it != coalesced.end())
             {
-                auto it = coalesced.begin();
+                // Its key may belong to a newer value by now, behind a barrier.
+                const auto byKey = coalescedByKey.find (it->second.key);
+                if (byKey != coalescedByKey.end() && byKey->second == it->first)
+                    coalescedByKey.erase (byKey);
+
                 item = std::move (it->second);
                 coalesced.erase (it);
             }

@@ -62,8 +62,10 @@ public:
 
         if (tryConnect())
         {
-            startThread (juce::Thread::Priority::normal);
+            // Connected first: the owner forgets what the device held on it, and
+            // must not forget what the thread is about to read.
             dispatchEvent ({ ControllerEvent::Connected, getDeviceId(), 0, 0.0f, getDeviceName() });
+            startThread (juce::Thread::Priority::normal);
         }
     }
 
@@ -134,10 +136,14 @@ private:
                 break;
         }
 
-        // Device lost during polling — notify and clean up
-        if (! threadShouldExit() && isConnected())
+        // Device lost during polling — notify and clean up. Not only while
+        // isConnected(): a driver that closes its device on a read error (the
+        // SpaceMouse) already reads as disconnected here, and the owner has to
+        // hear of it to forget the axes the device was holding.
+        if (! threadShouldExit())
         {
-            disconnect();
+            if (isConnected())
+                disconnect();
             dispatchEvent ({ ControllerEvent::Disconnected, getDeviceId(), 0, 0.0f, getDeviceName() });
         }
     }
@@ -152,8 +158,8 @@ private:
         {
             if (tryConnect())
             {
-                startThread (juce::Thread::Priority::normal);
                 dispatchEvent ({ ControllerEvent::Connected, getDeviceId(), 0, 0.0f, getDeviceName() });
+                startThread (juce::Thread::Priority::normal);
             }
         }
     }

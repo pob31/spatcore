@@ -155,6 +155,8 @@
 #include "spatcore/gpu/GpuHostWorkPool.h"
 #include "spatcore/rt/AudioParallelFor.h"
 #include "spatcore/dsp/DelayTargetSmoother.h"
+#include "spatcore/wfs/InputBufferAlgorithm.h"
+#include "spatcore/wfs/OutputBufferAlgorithm.h"
 #include "spatcore/dsp/OnePoleSmoother.h"
 #include "spatcore/dsp/FastDecibels.h"
 #include "spatcore/dsp/LfoPhasor.h"
@@ -377,6 +379,118 @@ static std::vector<float> runSmootherSequence()
         t += blockSize;
     }
     return stream;
+}
+
+// A single step after a long rest. The ramp used to last as long as the rest
+// did; with a longest ramp it lasts that long, and neither the step nor the
+// next one after another rest starts with a jump.
+static void testDelayTargetSmootherStepAfterRest()
+{
+    using spatcore::dsp::DelayTargetSmoother;
+    constexpr int block = 256;
+    constexpr double sr = 48000.0;
+
+    for (int window : { 2, 240, 480, 9600 })   // glide 0, 5 ms, 10 ms, 200 ms
+    {
+        DelayTargetSmoother s;
+        const int longest = std::max (window, DelayTargetSmoother::longestRamp (sr));
+        s.prepare (window, DelayTargetSmoother::longestRamp (sr));
+
+        std::int64_t now = 0;
+        float last = 1000.0f, largestStep = 0.0f;
+        const auto run = [&] (float target, std::int64_t samples)
+        {
+            for (const auto end = now + samples; now < end; now += block)
+            {
+                s.observe (target, now);
+                for (int i = 0; i < block; ++i)
+                {
+                    const auto out = s.smoothedAt (now + i);
+                    if (out.gain >= 1.0f)
+                    {
+                        largestStep = std::max (largestStep, std::fabs (out.delay - last));
+                        last = out.delay;
+                    }
+                }
+            }
+        };
+
+        // Under the teleport threshold, so that it glides.
+        const float step = std::min (100.0f, 2.0f * (float) window);
+
+        run (1000.0f, 60 * 48000);
+        largestStep = 0.0f;
+        run (1000.0f + step, longest + window + block);
+        CHECK (std::fabs (last - (1000.0f + step)) < 0.01f);
+
+        // The ramp's own slope, and no more: a jump would be half the step.
+        const float slope = step / (float) longest;
+        CHECK (largestStep < 2.0f * slope + 0.001f);
+
+        run (1000.0f + step, 30 * 48000);
+        largestStep = 0.0f;
+        run (1000.0f, longest + window + block);
+        CHECK (std::fabs (last - 1000.0f) < 0.01f);
+        CHECK (largestStep < 2.0f * slope + 0.001f);
+    }
+
+    // Between the points of a 50 Hz stream the limit changes nothing.
+    DelayTargetSmoother limited, unlimited;
+    limited.prepare (480, DelayTargetSmoother::longestRamp (sr));
+    unlimited.prepare (480);
+    float difference = 0.0f;
+    for (int b = 0; b < 400; ++b)
+    {
+        const float target = 1000.0f + 3.0f * (float) (b / 4);   // a new value every 1024 samples
+        limited.observe (target, (std::int64_t) b * block);
+        unlimited.observe (target, (std::int64_t) b * block);
+        for (int i = 0; b >= 40 && i < block; ++i)
+            difference = std::max (difference, std::fabs (limited.smoothedAt ((std::int64_t) b * block + i).delay
+                                                          - unlimited.smoothedAt ((std::int64_t) b * block + i).delay));
+    }
+    CHECK (difference < 0.01f);
+}
+
+// The CPU renderers play at every device block size, the ones under their own
+// 64-sample block included. The Output Buffer worker was told the size of the
+// device's block as if it were all there was to read, and never started.
+template <typename Algorithm>
+static bool playsAtBlockSize (int block)
+{
+    constexpr double sr = 48000.0;
+    const float delays[1] = { 1.0f }, levels[1] = { 1.0f }, zeros[1] = { 0.0f };
+
+    Algorithm algorithm;
+    algorithm.prepare (1, 1, sr, block, delays, levels, true, zeros, zeros, zeros, zeros);
+
+    juce::AudioBuffer<float> input (1, block), output (1, block);
+    juce::FloatVectorOperations::fill (input.getWritePointer (0), 0.5f, block);
+
+    // Real time, as the workers expect; DC, so a block that plays reads 0.5.
+    bool played = false;
+    const auto start = juce::Time::getMillisecondCounterHiRes();
+    for (int n = 0; ! played && juce::Time::getMillisecondCounterHiRes() - start < 3000.0; ++n)
+    {
+        output.clear();
+        juce::AudioSourceChannelInfo info (&output, 0, block);
+        algorithm.processBlock (info, input, 1, 1);
+        played = std::fabs (output.getSample (0, block - 1) - 0.5f) < 0.01f;
+
+        while (juce::Time::getMillisecondCounterHiRes() - start < n * 1000.0 * block / sr)
+            juce::Thread::yield();
+    }
+
+    algorithm.releaseResources();
+    return played;
+}
+
+static void testRenderersPlayAtSmallBlocks()
+{
+    for (int block : { 16, 32, 48, 64, 256 })
+    {
+        CHECK (playsAtBlockSize<spatcore::wfs::OutputBufferAlgorithm> (block));
+        CHECK (playsAtBlockSize<spatcore::wfs::InputBufferAlgorithm> (block));
+    }
 }
 
 static void testDelayTargetSmootherDeterminism()
@@ -1983,6 +2097,46 @@ namespace
     }
 }
 
+// A child the target lacks is appended through the same validator the merged
+// ones pass, at every depth, and keeps its order and its duplicates.
+static void testXmlPersistenceValidatesAppendedNodes()
+{
+    using spatcore::control::state::XmlPersistence;
+
+    const juce::Identifier level ("level"), item ("Item"), sub ("Sub");
+    XmlPersistence::Options options;
+    options.idProperty = "id";
+    options.propertyValidator = [level] (const juce::Identifier& name, const juce::var& v) -> std::optional<juce::var>
+    {
+        if (name == level && (double) v > 1.0)
+            return std::nullopt;
+        return v;
+    };
+    const XmlPersistence persistence (options);
+
+    juce::ValueTree source ("Root"), target ("Root");
+    juce::ValueTree good (item), bad (item), nested (sub), nestedBad (sub);
+    good.setProperty (level, 0.5, nullptr);
+    bad.setProperty (level, 40.0, nullptr);
+    bad.setProperty ("name", "kept", nullptr);
+    nested.setProperty (level, 0.25, nullptr);
+    nestedBad.setProperty (level, 99.0, nullptr);
+    bad.appendChild (nested, nullptr);
+    bad.appendChild (nestedBad, nullptr);
+    source.appendChild (good, nullptr);
+    source.appendChild (bad, nullptr);
+
+    persistence.mergeTreeRecursive (target, source, nullptr);
+
+    CHECK (target.getNumChildren() == 2);
+    CHECK ((double) target.getChild (0).getProperty (level) == 0.5);
+    CHECK (! target.getChild (1).hasProperty (level));
+    CHECK (target.getChild (1).getProperty ("name").toString() == "kept");
+    CHECK (target.getChild (1).getNumChildren() == 2);
+    CHECK ((double) target.getChild (1).getChild (0).getProperty (level) == 0.25);
+    CHECK (! target.getChild (1).getChild (1).hasProperty (level));
+}
+
 static void testXmlPersistenceSavesWholeFilesOnly()
 {
     using spatcore::control::state::XmlPersistence;
@@ -2610,6 +2764,115 @@ static void testOscIngestQueueTakesABurst()
         queue.drainNow();
         CHECK (reports == 1);
     }
+}
+
+// What survives coalescing drains in the order it arrived - a start command
+// after the destination sent ahead of it - and an address with a sub-index
+// (an EQ band) coalesces per sub-index.
+static void testOscIngestQueueKeepsArrivalOrder()
+{
+    using spatcore::control::osc::OSCIngestQueue;
+    using spatcore::control::osc::ConnectionMode;
+
+    juce::ScopedJuceInitialiser_GUI messageThread;   // the drain is a juce::Timer
+
+    // <address> ,<types> <one 32-bit big-endian word per type>
+    const auto message = [] (const char* address, const char* types, std::vector<int> words)
+    {
+        juce::MemoryOutputStream out;
+        const auto text = [&out] (const juce::String& s)
+        {
+            out.write (s.toRawUTF8(), (size_t) s.length());
+            out.writeRepeatedByte (0, (size_t) (4 - s.length() % 4));
+        };
+        text (address);
+        text ("," + juce::String (types));
+        for (int w : words)
+            out.writeIntBigEndian (w);
+        return out.getMemoryBlock();
+    };
+
+    OSCIngestQueue::Classifier classifier;
+    classifier.rules = { { "/in/", true } };
+    classifier.subIndexedAddresses = { "/in/band" };
+    classifier.barrierAddresses = { "/in/start" };
+    OSCIngestQueue queue (std::move (classifier));
+    queue.setMaxItemsPerTick (1000);
+
+    // Each dispatch is noted as "<address> <last word>".
+    juce::StringArray seen;
+    queue.setDispatch ([&seen] (const juce::MemoryBlock& d, const juce::String&, int, ConnectionMode)
+                       {
+                           const auto* bytes = static_cast<const char*> (d.getData());
+                           seen.add (juce::String (bytes) + " " + juce::String (
+                               (int) juce::ByteOrder::bigEndianInt (bytes + d.getSize() - 4)));
+                       });
+    const auto push = [&queue] (juce::MemoryBlock d) { queue.push (std::move (d), "127.0.0.1", 9000, ConnectionMode::UDP); };
+
+    for (int channel = 1; channel <= 64; ++channel)
+    {
+        seen.clear();
+        for (const char* address : { "/in/x", "/in/y", "/in/duration", "/in/start" })
+            push (message (address, "ii", { channel, 7 }));
+        queue.drainNow();
+        CHECK (seen.joinIntoString (",") == "/in/x 7,/in/y 7,/in/duration 7,/in/start 7");
+    }
+
+    // Newest wins, in the newest one's place.
+    seen.clear();
+    push (message ("/in/x", "ii", { 1, 1 }));
+    push (message ("/in/y", "ii", { 1, 2 }));
+    push (message ("/in/x", "ii", { 1, 3 }));
+    queue.drainNow();
+    CHECK (seen.joinIntoString (",") == "/in/y 2,/in/x 3");
+
+    // Two bands of one channel are two values; two writes to one band are one.
+    seen.clear();
+    push (message ("/in/band", "iii", { 1, 2, 10 }));
+    push (message ("/in/band", "iii", { 1, 5, 20 }));
+    push (message ("/in/band", "iii", { 1, 5, 30 }));
+    queue.drainNow();
+    CHECK (seen.joinIntoString (",") == "/in/band 10,/in/band 30");
+
+    // A band that is not an int32 cannot be keyed: every one of them arrives.
+    // So does a message cut short where the band should be.
+    seen.clear();
+    push (message ("/in/band", "ifi", { 1, 0x40000000, 10 }));
+    push (message ("/in/band", "ifi", { 1, 0x40000000, 20 }));
+    push (message ("/in/band", "ii",  { 1 }));
+    queue.drainNow();
+    CHECK (seen.size() == 3);
+
+    // The next destination, sent right behind a start, leaves the start its own;
+    // behind the barrier the newest wins again.
+    seen.clear();
+    push (message ("/in/x",     "ii", { 1, 2 }));
+    push (message ("/in/start", "ii", { 1, 0 }));
+    push (message ("/in/x",     "ii", { 1, 5 }));
+    push (message ("/in/x",     "ii", { 1, 6 }));
+    queue.drainNow();
+    CHECK (seen.joinIntoString (",") == "/in/x 2,/in/start 0,/in/x 6");
+
+    // Drained up to the barrier only, the value behind it is still replaceable.
+    seen.clear();
+    push (message ("/in/x",     "ii", { 1, 2 }));
+    push (message ("/in/start", "ii", { 1, 0 }));
+    push (message ("/in/x",     "ii", { 1, 5 }));
+    queue.setMaxItemsPerTick (1);
+    queue.drainNow();
+    push (message ("/in/x",     "ii", { 1, 6 }));
+    queue.setMaxItemsPerTick (1000);
+    queue.drainNow();
+    CHECK (seen.joinIntoString (",") == "/in/x 2,/in/start 0,/in/x 6");
+
+    // One order for both paths: a message no rule matches takes the FIFO, and
+    // comes out between the values it was sent between.
+    seen.clear();
+    push (message ("/in/x",  "ii", { 1, 1 }));
+    push (message ("/other", "i",  { 2 }));
+    push (message ("/in/y",  "ii", { 1, 3 }));
+    queue.drainNow();
+    CHECK (seen.joinIntoString (",") == "/in/x 1,/other 2,/in/y 3");
 }
 
 // The receiver asks its system for room for a burst: at least the 64 KB JUCE
@@ -3440,6 +3703,50 @@ static void testBiquadCoefficientsMatchAudioPath()
         CHECK (bitEqualFloat (wild.a1, clamped.a1));
         CHECK (bitEqualFloat (wild.a2, clamped.a2));
     }
+}
+
+//==============================================================================
+// A shelf stays finite at any slope and gain a caller can pass, and a band that
+// was handed a NaN sample plays again on the next block.
+template <typename Filter>
+static void checkShelvesStayFinite (int lowShelf, int highShelf)
+{
+    for (int shape : { lowShelf, highShelf })
+        for (float slope : { 0.1f, 0.7f, 1.0f, 2.0f, 10.0f, 20.0f, 1.0e6f })
+            for (float gainDb : { -24.0f, -12.0f, 12.0f, 24.0f })
+            {
+                Filter filter;
+                filter.prepare (48000.0);
+                filter.setParameters (shape, 200.0f, gainDb, 0.7f, slope);
+
+                bool finite = true;
+                for (int block = 0; block < 40; ++block)
+                {
+                    float samples[256];
+                    for (int i = 0; i < 256; ++i)
+                        samples[i] = 0.1f * std::sin (0.05f * (float) (block * 256 + i));
+                    filter.processBlock (samples, 256);
+                    for (float s : samples)
+                        finite = finite && std::isfinite (s) && std::fabs (s) < 4.0f;
+                }
+                CHECK (finite);
+            }
+
+    Filter filter;
+    filter.prepare (48000.0);
+    filter.setParameters (lowShelf, 200.0f, 6.0f, 0.7f, 0.7f);
+    float bad[4] = { 0.1f, std::numeric_limits<float>::quiet_NaN(), 0.1f, 0.1f };
+    filter.processBlock (bad, 4);
+    float good[4] = { 0.1f, 0.1f, 0.1f, 0.1f };
+    filter.processBlock (good, 4);
+    for (float s : good)
+        CHECK (std::isfinite (s));
+}
+
+static void testShelvesStayFinite()
+{
+    checkShelvesStayFinite<spatcore::dsp::OutputEQBiquadFilter> (2, 5);
+    checkShelvesStayFinite<spatcore::dsp::ReverbBiquadFilter>   (2, 4);
 }
 
 //==============================================================================
@@ -16020,6 +16327,8 @@ int main()
         testAcousticSendMatrixHistoryLength();
         testLockFreeRingBuffer();
         testDelayTargetSmootherDeterminism();
+        testDelayTargetSmootherStepAfterRest();
+        testRenderersPlayAtSmallBlocks();
         testRtSnapshot();
         testRtTripleBuffer();
         testOnePoleSmoother();
@@ -16161,6 +16470,7 @@ int main()
         testOscBundleDepthCap();
         testTreeParameterStoreInterceptorRefuses();
         testXmlPersistenceSavesWholeFilesOnly();
+        testXmlPersistenceValidatesAppendedNodes();
         testRtThreadPriority();
         testGpuHostWorkPoolDeterminism();
         testGpuHostWorkPoolCrossGenBarrier();
@@ -16171,6 +16481,7 @@ int main()
         testMultiChannelEQBankEquivalence();
         testBiquadCoefficientsMatchAudioPath();
         testBiquadMagnitudeResponse();
+        testShelvesStayFinite();
         testBiquadGoldenCoefficients();
         testOutputEQProcessorNeutrality();
         testHardwareIndexMapContiguous();
@@ -16208,6 +16519,7 @@ int main()
             testMcpDispatcherRefusesDeepNesting();
             testTrackingIngestQueueDropsNonFinite();
             testOscIngestQueueTakesABurst();
+            testOscIngestQueueKeepsArrivalOrder();
             testOscReceiverAsksForRoom();
         }
     }

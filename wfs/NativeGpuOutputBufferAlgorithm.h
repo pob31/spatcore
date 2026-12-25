@@ -63,6 +63,7 @@ public:
     {
         const juce::SpinLock::ScopedLockType lock (procLock);
         ready.store (false, std::memory_order_release);
+        failed.store (false, std::memory_order_relaxed);
         lastError.clear();
         processingEnabledFlag = processingEnabled;
 
@@ -73,6 +74,7 @@ public:
         if (backend == nullptr)
         {
             lastError = "No GPU backend available (using CPU)";
+            failed.store (true, std::memory_order_release);
             return false;
         }
 
@@ -89,6 +91,7 @@ public:
         {
             lastError = juce::String (backend->getLastError());
             DBG ("Native GPU OutputBuffer: backend init failed: " + lastError);
+            failed.store (true, std::memory_order_release);
             return false;
         }
         backend->setMatrixPointers (delayTimesMsPtr, levelsPtr,
@@ -101,6 +104,7 @@ public:
             lastError = pipeline.getLastError();
             DBG ("Native GPU OutputBuffer: pipeline init failed: " + lastError);
             backend.reset();
+            failed.store (true, std::memory_order_release);
             return false;
         }
 
@@ -201,6 +205,7 @@ public:
     {
         const juce::SpinLock::ScopedLockType lock (procLock);
         ready.store (false, std::memory_order_release);
+        failed.store (false, std::memory_order_relaxed);
         pipeline.release();
         backend.reset();
     }
@@ -214,6 +219,13 @@ public:
 
     bool isReady() const noexcept              { return ready.load (std::memory_order_acquire); }
     juce::String getLastError() const          { return lastError; }
+
+    /** The GPU could not be prepared, or stopped while running (a driver reset,
+        a device lost). The output is silence until the owner does something
+        about it; nothing else reports it. Not true after releaseResources(),
+        which a device change goes through. */
+    bool hasFailed() const noexcept            { return failed.load (std::memory_order_acquire) || pipeline.hasPumpFailed(); }
+    juce::String getFailureReason() const      { return pipeline.hasPumpFailed() ? pipeline.getLastError() : lastError; }
     juce::String getDeviceName() const         { return backend ? juce::String (backend->getDeviceName()) : juce::String(); }
     float getLastGpuExecMs() const noexcept    { return pipeline.getLastPumpMs(); }
     float getAndResetPeakGpuExecMs() noexcept  { return pipeline.getAndResetPeakPumpMs(); }
@@ -231,6 +243,7 @@ private:
     bool processingEnabledFlag { false };
     juce::String lastError;
     std::atomic<bool> ready { false };
+    std::atomic<bool> failed { false };
     juce::SpinLock procLock;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NativeGpuOutputBufferAlgorithm)

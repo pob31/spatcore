@@ -247,6 +247,14 @@ juce::String OSCRateLimiter::buildCoalescingKey(const juce::OSCMessage& message)
     if (message.size() > 0 && message[0].isInt32())
     {
         int channelId = message[0].getInt32();
+
+        // <channel> <band> <value>: the band is part of what is being set, so
+        // two bands of one channel are two values, not a newer one of the same.
+        // Only this exact shape - in a longer message the second int32 can be a
+        // value itself, and keying on it would keep stale ones.
+        if (message.size() == 3 && message[1].isInt32() && message[2].isFloat32())
+            return address + ":" + juce::String(channelId) + ":" + juce::String(message[1].getInt32());
+
         return address + ":" + juce::String(channelId);
     }
 
