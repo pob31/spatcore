@@ -125,7 +125,7 @@ namespace
             "knowledge_session_concepts.md",
             "Sessions, snapshots, and scope",
             "How a session is organized (configuration + snapshots + samples + IRs), what's in each saved "
-            "file, the snapshot scope system (parameter-level, per-channel granularity), backup/autosave, "
+            "file, the snapshot scope system (parameter-level, per-channel granularity), what is saved when, backups, "
             "OSC-driven snapshot operations."
         },
         {
