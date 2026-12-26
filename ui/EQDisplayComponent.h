@@ -361,6 +361,8 @@ public:
             isDragging = true;
             dragMode = DragMode::Both;
             dragStartPos = e.position;
+            dragHasMoved = false;
+            dragGrabOffset = e.position - markerPositionIncludingOff (clickedBand);
             setMouseCursor (juce::MouseCursor::DraggingHandCursor);
 
             beginGesture ("EQ Band " + juce::String (selectedBand + 1));
@@ -378,6 +380,7 @@ public:
                 isDragging = true;
                 dragMode = crosshairMode;
                 dragStartPos = e.position;
+                dragHasMoved = false;
 
                 // Remember the originals so the drag can be relative.
                 auto bandTree = eqTree.getChild (selectedBand);
@@ -429,6 +432,13 @@ public:
         if (! isDragging || selectedBand < 0)
             return;
 
+        // A press that selects a band is not a drag. The auto-repeat reports one
+        // every 50 ms, moved or not.
+        if (! dragHasMoved && e.position.getDistanceFrom (dragStartPos) < 3.0f * paintScale())
+            return;
+        dragHasMoved = true;
+        const auto markerPos = e.position - dragGrabOffset;     // the marker stays where it was grabbed
+
         auto bandTree = eqTree.getChild (selectedBand);
         if (! bandTree.isValid())
             return;
@@ -448,7 +458,7 @@ public:
             }
             else
             {
-                newFreq = xToFrequency (e.position.x);
+                newFreq = xToFrequency (markerPos.x);
             }
             newFreq = juce::jlimit (20.0f, 20000.0f, newFreq);
             setBandParameter (selectedBand, config.frequencyId, static_cast<int> (newFreq));
@@ -466,7 +476,7 @@ public:
             }
             else
             {
-                newGain = yTodB (e.position.y);
+                newGain = yTodB (markerPos.y);
             }
             newGain = juce::jlimit (mindB, maxdB, newGain);
             setBandParameter (selectedBand, config.gainId, newGain);
@@ -1207,6 +1217,8 @@ private:
     bool isDragging = false;
     DragMode dragMode = DragMode::None;
     juce::Point<float> dragStartPos;
+    juce::Point<float> dragGrabOffset;    // from the marker's centre to the pointer
+    bool dragHasMoved = false;
     float dragStartFreq = 0.0f;   // original freq at crosshair drag start
     float dragStartGain = 0.0f;   // original gain at crosshair drag start
 

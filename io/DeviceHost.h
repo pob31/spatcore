@@ -81,7 +81,12 @@ public:
 
         auto setup = deviceManager.getAudioDeviceSetup();
 
-        setup.inputDeviceName  = deviceName;
+        // The name comes from the list of outputs. Where a device's inputs are
+        // another device (Core Audio's built-in ones, Windows Audio) or it has
+        // none, asking for them by this name opens nothing at all.
+        const auto* type = deviceManager.getCurrentDeviceTypeObject();
+        const bool hasInputs = type == nullptr || type->getDeviceNames (true).contains (deviceName);
+        setup.inputDeviceName  = hasInputs ? deviceName : juce::String();
         setup.outputDeviceName = deviceName;
 
         // Let the device pick: its defaults are valid, the previous device's

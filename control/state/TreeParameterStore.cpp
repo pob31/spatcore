@@ -14,6 +14,7 @@ TreeParameterStore::TreeParameterStore (int numUndoDomains, const juce::StringAr
 {
     jassert (numUndoDomains >= 1);
     undoManagers.reserve (static_cast<size_t> (numUndoDomains));
+    undoStepOpenedMs.assign (static_cast<size_t> (numUndoDomains), 0);
     for (int i = 0; i < numUndoDomains; ++i)
         undoManagers.push_back (std::make_unique<juce::UndoManager>());
 }
@@ -159,6 +160,8 @@ void TreeParameterStore::beginUndoTransaction (const juce::String& transactionNa
     // skip the transaction-naming step instead of crashing.
     if (auto* mgr = getActiveUndoManager())
         mgr->beginNewTransaction (transactionName);
+
+    undoStepOpenedMs[static_cast<size_t> (activeDomain)] = juce::Time::currentTimeMillis();
 }
 
 void TreeParameterStore::clearUndoHistory()

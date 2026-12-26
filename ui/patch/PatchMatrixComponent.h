@@ -347,6 +347,7 @@ private:
     juce::Point<int> dragStartPos;
     juce::Point<int> scrollStartOffset;
     bool isDraggingToScroll = false;
+    bool touchesScrolled = false;       // two fingers scrolled: none of them patches until all are up
     int touchFingerCount = 0;
     int scrollDragSourceIndex = -1;  // Track which touch source initiated scroll
 
@@ -357,8 +358,10 @@ private:
         juce::Point<int> currentCell{-1, -1};
         std::vector<PatchPoint> previewPatches;
         bool isActive = false;
+        bool isRemoval = false;     // a finger on an existing patch: gone when it lifts
     };
     PatchDragState patchDragState;
+    void removePatchAt (juce::Point<int> cell);
 
     // Hover state
     juce::Point<int> hoveredCell{-1, -1};

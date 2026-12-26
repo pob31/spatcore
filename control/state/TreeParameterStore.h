@@ -151,6 +151,10 @@ public:
     /** Begin a new undo transaction on the active domain */
     void beginUndoTransaction (const juce::String& name);
 
+    /** When the active domain's current step was opened (juce::Time milliseconds,
+        0 = never): an app that opens steps by itself needs to know. */
+    juce::int64 getUndoStepOpenedMs() const { return undoStepOpenedMs[static_cast<size_t> (activeDomain)]; }
+
     /** Clear undo history for the active domain */
     void clearUndoHistory();
 
@@ -270,6 +274,7 @@ private:
     //==========================================================================
 
     std::vector<std::unique_ptr<juce::UndoManager>> undoManagers;
+    std::vector<juce::int64> undoStepOpenedMs;   // per domain
     juce::StringArray undoDomainNames;
     int activeDomain = 0;
     int undoSuppressionCount = 0;   // > 0 while a ScopedUndoSuppression is alive
