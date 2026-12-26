@@ -506,6 +506,27 @@ public:
         reader->read (&buffer, 0, numSamples, 0, true, false);
         double fileSR = reader->sampleRate;
 
+        setPendingIR (std::move (buffer), file, fileSR);
+    }
+
+    /** Take the IR out again, through the same fade: the IR algorithm is silent
+        until another one is loaded. For a show with no IR file, or one whose
+        file is missing, which used to keep the previous show's. */
+    void unloadIR()
+    {
+        setPendingIR ({}, {}, 0.0);
+    }
+
+    /** The IR the engine holds for its algorithm, or an empty File. */
+    juce::File getRequestedIRFile()
+    {
+        std::lock_guard<std::mutex> lock (pendingIRMutex);
+        return pendingIRFile;
+    }
+
+private:
+    void setPendingIR (juce::AudioBuffer<float>&& buffer, const juce::File& file, double fileSR)
+    {
         // Store the IR for the engine thread to pick up during fade. The
         // buffer is RETAINED (copied at use, not moved) so a later backend
         // switch can rebuild a fresh algorithm without a UI re-push.
@@ -522,6 +543,7 @@ public:
             fadeState.store (FadingOut, std::memory_order_release);
     }
 
+public:
     /** Set IR parameters (trim, length). Only effective for IR algorithm.
         Values are retained so rebuilt instances (backend switches) get them
         re-applied without a UI re-push. */

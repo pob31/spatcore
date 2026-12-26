@@ -5779,6 +5779,61 @@ static void testAcousticTapAccumulatesAndClamps()
 // number for both proves nothing.
 //==============================================================================
 
+/** A level that changes is faded, never cut (audit 2026-12-26, audio-R8). */
+static void testAcousticTapFadesLevelChanges()
+{
+    using namespace spatcore::dsp;
+
+    const double sr = 48000.0;
+    const int numSamples = 64;
+    const int lineLen = 1 << 14;
+
+    // A 100 Hz tone at 0.5, 7.3 ms down the line. Its own steepest step is
+    // 0.0065; the send switched off or on used to step by up to 0.5. The level
+    // that closes a cell comes with a zero delay and shelf, as a muted matrix
+    // entry does.
+    for (const float shelfDb : { 0.0f, -6.0f })
+    {
+        AcousticTapCell cell;
+        cell.prepare (sr, (int) (sr * 0.010));
+        std::vector<float> line ((size_t) lineLen, 0.0f);
+
+        float previous = 0.0f, largestStep = 0.0f, peakOpen = 0.0f, tailAfterClose = 0.0f;
+        std::int64_t counter = 0;
+        for (int block = 0; block < 240; ++block)
+        {
+            for (int i = 0; i < numSamples; ++i)
+                line[(size_t) ((counter + i) % lineLen)] =
+                    (float) (0.5 * std::sin (2.0 * 3.14159265358979 * 100.0 * (double) (counter + i) / sr));
+
+            // off, on, off at an arbitrary phase, on again at half, and off
+            const float level = block < 11 ? 0.0f : block < 83 ? 1.0f : block < 121 ? 0.0f : block < 190 ? 0.5f : 0.0f;
+            const bool muted = level == 0.0f;
+
+            std::vector<float> out ((size_t) numSamples, 0.0f);
+            if (! cell.isSilentAt (level))
+                processAcousticTap (cell, line.data(), lineLen, (int) (counter % lineLen), counter, numSamples,
+                                    muted ? 0.0f : 7.3f, muted ? 0.0f : shelfDb, level, sr, out.data());
+
+            for (const float v : out)
+            {
+                largestStep = std::fmax (largestStep, std::fabs (v - previous));
+                previous = v;
+                if (block > 60 && block < 83)
+                    peakOpen = std::fmax (peakOpen, std::fabs (v));
+                if (block > 83 + 960 / numSamples && block < 121)
+                    tailAfterClose = std::fmax (tailAfterClose, std::fabs (v));
+            }
+            counter += numSamples;
+        }
+
+        CHECK (peakOpen > 0.45f);            // it did open
+        CHECK (tailAfterClose == 0.0f);      // and close
+        CHECK (largestStep < 0.0085f);       // the tone's own slope, plus the fade's
+        CHECK (cell.isSilentAt (0.0f));
+    }
+}
+
 static void testAcousticTapFastPathMatchesGeneral()
 {
     using namespace spatcore::dsp;
@@ -5962,6 +6017,73 @@ static void testReverbEngineResetForgetsTheTail()
     engine.startProcessing();
     CHECK (run (40, false) == 0.0f);      // was the old passage, at nearly its level
     CHECK (run (100, true) > 0.01f);      // and it still works
+    engine.stopProcessing();
+}
+
+/** A show with no IR, or whose IR is missing, must not keep the previous
+    show's (audit 2026-12-26, audio-R6): there was no way to take one out. */
+static void testReverbEngineUnloadsItsIr()
+{
+    using namespace spatcore::reverb;
+
+    constexpr int block = 256;
+    const juce::TemporaryFile wav (".wav");
+    {
+        juce::AudioBuffer<float> response (1, 24000);
+        juce::Random random (3);
+        for (int i = 0; i < response.getNumSamples(); ++i)
+            response.setSample (0, i, (random.nextFloat() - 0.5f) * std::exp (-(float) i / 6000.0f));
+        std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::FileOutputStream> (wav.getFile());
+        auto writer = juce::WavAudioFormat().createWriterFor (stream, juce::AudioFormatWriterOptions()
+                                                                          .withSampleRate (48000.0)
+                                                                          .withNumChannels (1)
+                                                                          .withBitsPerSample (24));
+        CHECK (writer != nullptr);
+        if (writer == nullptr)
+            return;
+        writer->writeFromAudioSampleBuffer (response, 0, response.getNumSamples());
+    }
+
+    ReverbEngine engine;
+    engine.prepareToPlay (48000.0, block, 1);
+    engine.setAlgorithmType (ReverbEngine::IR);
+    engine.startProcessing();
+
+    std::vector<float> data ((size_t) block);
+    juce::Random random (4);
+    const auto peakOver = [&] (int blocks)
+    {
+        float peak = 0.0f;
+        for (int b = 0; b < blocks; ++b)
+        {
+            for (auto& v : data)
+                v = random.nextFloat() - 0.5f;
+            engine.pushNodeInput (0, data.data(), block);
+            juce::Thread::sleep (6);
+            engine.pullNodeOutput (0, data.data(), block);
+            for (auto v : data)
+                peak = juce::jmax (peak, std::abs (v));
+        }
+        return peak;
+    };
+
+    engine.loadIRFile (wav.getFile());
+    CHECK (engine.getRequestedIRFile() == wav.getFile());
+    float peak = 0.0f;
+    for (int wait = 0; wait < 20 && peak < 0.001f; ++wait)
+        peak = peakOver (20);
+    CHECK (peak > 0.001f);
+
+    engine.unloadIR();
+    CHECK (engine.getRequestedIRFile() == juce::File());
+    peakOver (60);                        // the fade, 50 ms, and what was queued
+    CHECK (peakOver (40) == 0.0f);
+
+    engine.loadIRFile (wav.getFile());    // and it takes the next one
+    peak = 0.0f;
+    for (int wait = 0; wait < 20 && peak < 0.001f; ++wait)
+        peak = peakOver (20);
+    CHECK (peak > 0.001f);
     engine.stopProcessing();
 }
 
@@ -15699,6 +15821,11 @@ static void testEffectsEngineUnroutedChannelsStillRun()
     rig.core.setFeedMatrices (rig.delays.data(), rig.levels.data(), rig.hf.data(),
                               rig.stride, rig.nSrc, rig.nFx);
 
+    // A send that opens in a running engine fades in over 20 ms, 15 of these
+    // blocks; the ledger is counted after it.
+    for (int b = 0; b < 16; ++b)
+        CHECK (rig.callbackSilent() == 1);
+
     CHECK (rig.callbackOn (0, signal.data()) == 1);
     CHECK (rig.callbackSilent() == 1);
 
@@ -16451,7 +16578,9 @@ int main()
         testAcousticTapAirAbsorptionShelf();
         testAcousticTapAccumulatesAndClamps();
         testAcousticTapFastPathMatchesGeneral();
+        testAcousticTapFadesLevelChanges();
         testIrReverbIsSilentUntilItsIrIsLoaded();
+        testReverbEngineUnloadsItsIr();
         testReverbEngineResetForgetsTheTail();
         testReverbReturnProcessorMatrixStride();
         testReverbReturnProcessorAccumulatesOntoDirect();

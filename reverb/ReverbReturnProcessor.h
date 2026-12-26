@@ -190,10 +190,10 @@ private:
             const int matrixIdx = nodeIdx * stride + outIdx;
             const float returnLevel = levels[matrixIdx];
 
-            if (returnLevel <= 0.0001f)
-                continue;
-
+            // A closed cell costs nothing once its fade-out is over
             const size_t cell = (size_t) nodeIdx * (size_t) preparedOutputs + (size_t) outIdx;
+            if (tapCells[cell].isSilentAt (returnLevel))
+                continue;
 
             const float delayMs = (delaysMs != nullptr) ? delaysMs[matrixIdx] : 0.0f;
             const float shelfDb = (hfDb != nullptr) ? hfDb[matrixIdx] : 0.0f;
