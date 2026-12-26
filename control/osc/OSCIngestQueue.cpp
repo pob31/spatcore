@@ -35,6 +35,10 @@ OSCIngestQueue::OSCIngestQueue (Classifier classifierIn)
         if (address.isNotEmpty())
             barrierAddresses.push_back (address.toStdString());
 
+    for (const auto& word : classifierIn.stepWords)
+        if (word.isNotEmpty())
+            stepWords.push_back (word.toLowerCase().toStdString());
+
     // Drain at a fixed cadence on the MessageManager thread. This
     // guarantees the GUI gets idle slices between batches, which
     // callAsync-on-demand draining cannot (each call piles onto the MM
@@ -169,6 +173,23 @@ bool OSCIngestQueue::tryClassify (const char* data, int dataSize,
         return false;
 
     const int channelId = readBigEndianInt32 (data + argStart);
+
+    // "<channel> inc <amount>": a step from the value as it stands, not a newer
+    // version of the last one.
+    if (typeTagStart + 2 < tagEnd && data[typeTagStart + 2] == 's')
+    {
+        const char* text = data + argStart + 4;
+        const int room = dataSize - (argStart + 4);
+        for (const auto& word : stepWords)
+        {
+            const int length = static_cast<int> (word.size());
+            bool same = length < room && text[length] == '\0';
+            for (int i = 0; same && i < length; ++i)
+                same = (text[i] >= 'A' && text[i] <= 'Z' ? text[i] + ('a' - 'A') : text[i]) == word[(size_t) i];
+            if (same)
+                return false;
+        }
+    }
 
     const bool hasSubIndex = addressIsOneOf (subIndexedAddresses, data, dataSize);
 

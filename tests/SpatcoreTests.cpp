@@ -2806,6 +2806,7 @@ static void testOscIngestQueueKeepsArrivalOrder()
     classifier.rules = { { "/in/", true } };
     classifier.subIndexedAddresses = { "/in/band" };
     classifier.barrierAddresses = { "/in/start" };
+    classifier.stepWords = { "inc", "dec" };
     OSCIngestQueue queue (std::move (classifier));
     queue.setMaxItemsPerTick (1000);
 
@@ -2828,6 +2829,20 @@ static void testOscIngestQueueKeepsArrivalOrder()
         push (message ("/in/level", "iff", { 1, 40, 41 }));
         queue.drainNow();
         CHECK (seen.joinIntoString (",") == "/in/level 30,/in/level 41");
+        seen.clear();
+    }
+
+    // Steps are edits: every one arrives, in its place among the values.
+    {
+        const auto word = [] (const char* w) { return (int) juce::ByteOrder::bigEndianInt (w); };
+        push (message ("/in/level", "if", { 1, 10 }));
+        push (message ("/in/level", "isf", { 1, word ("dec\0"), 1 }));
+        push (message ("/in/level", "isf", { 1, word ("DEC\0"), 2 }));
+        push (message ("/in/level", "isf", { 1, word ("inc\0"), 3 }));
+        push (message ("/in/level", "isf", { 1, word ("abc\0"), 4 }));     // some other text: newest wins
+        push (message ("/in/level", "isf", { 1, word ("abc\0"), 5 }));
+        queue.drainNow();
+        CHECK (seen.joinIntoString (",") == "/in/level 10,/in/level 1,/in/level 2,/in/level 3,/in/level 5");
         seen.clear();
     }
 

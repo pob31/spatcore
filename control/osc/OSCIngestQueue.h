@@ -103,6 +103,11 @@ public:
          *  key waits behind the command instead of replacing the value the
          *  command was sent to use. */
         std::vector<juce::String> barrierAddresses;
+
+        /** Words that make a per-channel message a STEP from the current value
+            when they are its second argument ("inc", "dec"; any case). Two
+            steps are two edits, so they never coalesce. */
+        std::vector<juce::String> stepWords;
     };
 
     using DispatchFn = std::function<void (const juce::MemoryBlock& data,
@@ -201,6 +206,7 @@ private:
     std::vector<std::string> bypassAddresses;
     std::vector<std::string> subIndexedAddresses;
     std::vector<std::string> barrierAddresses;
+    std::vector<std::string> stepWords;
     bool                     digitAfterPrefixBypasses = true;
 
     juce::CriticalSection                            lock;
