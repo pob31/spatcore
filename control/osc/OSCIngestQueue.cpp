@@ -82,6 +82,20 @@ bool OSCIngestQueue::addressIsOneOf (const std::vector<std::string>& addresses,
     return false;
 }
 
+bool OSCIngestQueue::holdsABarrier (const char* data, int dataSize) const noexcept
+{
+    if (dataSize < 8 || std::memcmp (data, "#bundle", 8) != 0)
+        return addressIsOneOf (barrierAddresses, data, dataSize);
+
+    // A command sent in a bundle reads the values sent ahead of the bundle too.
+    // Every element, nested ones included, starts on a 4-byte boundary; an
+    // argument that happens to spell an address only costs a replacement.
+    for (int i = 16; i < dataSize; i += 4)
+        if (data[i] == '/' && addressIsOneOf (barrierAddresses, data + i, dataSize - i))
+            return true;
+    return false;
+}
+
 bool OSCIngestQueue::tryClassify (const char* data, int dataSize,
                                    juce::String& outKey) const
 {
@@ -167,6 +181,10 @@ bool OSCIngestQueue::tryClassify (const char* data, int dataSize,
     if (addr.isEmpty())
         return false;
     outKey = addr + "|" + juce::String (channelId);
+
+    // The argument types too: a value and the same value with a fade time are two
+    // instructions, "start at -60" and "go to 0 in 3 s", not two versions of one.
+    outKey += safeStringFromBytes (data + typeTagStart, tagEnd - typeTagStart);
     if (hasSubIndex)
         outKey += "|" + juce::String (readBigEndianInt32 (data + argStart + 4));
     return true;
@@ -182,9 +200,8 @@ void OSCIngestQueue::push (juce::MemoryBlock data,
         static_cast<const char*> (data.getData()),
         static_cast<int> (data.getSize()),
         coalesceKey);
-    const bool isBarrier = addressIsOneOf (barrierAddresses,
-                                           static_cast<const char*> (data.getData()),
-                                           static_cast<int> (data.getSize()));
+    const bool isBarrier = holdsABarrier (static_cast<const char*> (data.getData()),
+                                          static_cast<int> (data.getSize()));
 
     {
         const juce::ScopedLock sl (lock);

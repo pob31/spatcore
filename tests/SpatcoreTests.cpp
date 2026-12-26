@@ -2819,6 +2819,36 @@ static void testOscIngestQueueKeepsArrivalOrder()
                        });
     const auto push = [&queue] (juce::MemoryBlock d) { queue.push (std::move (d), "127.0.0.1", 9000, ConnectionMode::UDP); };
 
+    // A value and the same value with a fade time are two instructions: neither
+    // replaces the other, while each still gives way to a newer one of its kind.
+    {
+        push (message ("/in/level", "if", { 1, 10 }));
+        push (message ("/in/level", "iff", { 1, 20, 21 }));
+        push (message ("/in/level", "if", { 1, 30 }));
+        push (message ("/in/level", "iff", { 1, 40, 41 }));
+        queue.drainNow();
+        CHECK (seen.joinIntoString (",") == "/in/level 30,/in/level 41");
+        seen.clear();
+    }
+
+    // A command inside a bundle protects what was sent ahead of the bundle.
+    {
+        juce::MemoryOutputStream bundle;
+        bundle.write ("#bundle\0", 8);
+        bundle.writeInt64BigEndian (1);
+        for (const auto& element : { message ("/in/other", "if", { 9, 9 }), message ("/in/start", "i", { 1 }) })
+        {
+            bundle.writeIntBigEndian ((int) element.getSize());
+            bundle.write (element.getData(), element.getSize());
+        }
+        push (message ("/in/level", "if", { 1, 10 }));
+        push (bundle.getMemoryBlock());
+        push (message ("/in/level", "if", { 1, 30 }));
+        queue.drainNow();
+        CHECK (seen.size() == 3 && seen[0] == "/in/level 10" && seen[2] == "/in/level 30");
+        seen.clear();
+    }
+
     for (int channel = 1; channel <= 64; ++channel)
     {
         seen.clear();
