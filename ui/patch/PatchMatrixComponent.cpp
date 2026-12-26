@@ -655,7 +655,7 @@ void PatchMatrixComponent::valueTreePropertyChanged(juce::ValueTree& tree,
     {
         updateChannelCounts();
 
-        if (config.hostManagesRows)
+        if (config.hostManagesRows || (config.loadInProgress != nullptr && config.loadInProgress()))
         {
             // The host rewrote patchData in the same operation — just track
             // the new dimensions; never prune-and-save a stale copy back.
@@ -709,7 +709,7 @@ void PatchMatrixComponent::valueTreeChildAdded(juce::ValueTree& parent, juce::Va
     // Check if this is an input/output channel being added
     if (parent == channelsTree)
     {
-        if (config.hostManagesRows)
+        if (config.hostManagesRows || (config.loadInProgress != nullptr && config.loadInProgress()))
         {
             // The host inserts the new channel's patch row itself (its
             // patchData write follows and is mirrored there) — auto-patching
@@ -814,7 +814,7 @@ void PatchMatrixComponent::valueTreeChildRemoved(juce::ValueTree& parent, juce::
     {
         updateChannelCounts();
 
-        if (config.hostManagesRows)
+        if (config.hostManagesRows || (config.loadInProgress != nullptr && config.loadInProgress()))
         {
             // The host removes exactly the deleted channel's row itself (a
             // MIDDLE row when numbers have gaps); pruning by count here would

@@ -108,6 +108,11 @@ struct PatchMatrixConfig
     /// host's rows. False keeps the historical count-driven behaviour.
     bool hostManagesRows = false;
 
+    /// True while the host loads a project. Channels that come and go then do
+    /// not patch or prune anything: the project's own patchData is on its way,
+    /// and saving the previous one meanwhile would write it into this project.
+    std::function<bool()> loadInProgress;
+
     //==========================================================================
     // Host queries.
 
