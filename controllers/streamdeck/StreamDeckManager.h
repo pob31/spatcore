@@ -15,6 +15,7 @@
  * says what a gesture is.
  */
 
+#include <optional>
 #include <juce_events/juce_events.h>
 #include "../../control/osc/OscTransportTypes.h"
 #include "StreamDeckDevice.h"
@@ -756,8 +757,8 @@ private:
     {
         for (int i = 0; i < 4; ++i)
         {
-            cachedButtonStates[i] = false;
-            cachedTopRowStates[i] = false;
+            cachedButtonStates[i].reset();
+            cachedTopRowStates[i].reset();
         }
     }
 
@@ -786,10 +787,12 @@ private:
     bool dialPressed[4] = { false, false, false, false };
 
     // Cached toggle button states for detecting UI-originated changes
-    bool cachedButtonStates[4] = { false, false, false, false };
+    // Empty = not known: drawn at the next tick. A page is drawn while a press is
+    // still on its way, and "off" here would match the state it then leaves.
+    std::optional<bool> cachedButtonStates[4];
 
     // Cached custom top-row button states for detecting UI-originated changes
-    bool cachedTopRowStates[4] = { false, false, false, false };
+    std::optional<bool> cachedTopRowStates[4];
 
     // Guard flag to prevent feedback loops during controller→parameter updates
     bool isUpdatingFromController = false;

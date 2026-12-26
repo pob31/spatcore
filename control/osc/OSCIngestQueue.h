@@ -97,11 +97,17 @@ public:
          *  not an int32 takes the FIFO path. */
         std::vector<juce::String> subIndexedAddresses;
 
-        /** Exact addresses of commands that READ values (a start). What is
+        /** Exact addresses of commands that READ values (a start), sent alone
+         *  or inside a bundle. What is
          *  queued when one arrives stays queued: a later write to the same
          *  key waits behind the command instead of replacing the value the
          *  command was sent to use. */
         std::vector<juce::String> barrierAddresses;
+
+        /** Words that make a per-channel message a STEP from the current value
+            when they are its second argument ("inc", "dec"; any case). Two
+            steps are two edits, so they never coalesce. */
+        std::vector<juce::String> stepWords;
     };
 
     using DispatchFn = std::function<void (const juce::MemoryBlock& data,
@@ -183,6 +189,9 @@ private:
      *  coalesce key. Returns false for unparseable, bundles, or
      *  non-coalesceable addresses, in which case the caller routes to
      *  the FIFO. */
+    /** True for a barrier command, and for a bundle that holds one. */
+    bool holdsABarrier (const char* data, int dataSize) const noexcept;
+
     bool tryClassify (const char* data, int dataSize,
                       juce::String& outKey) const;
 
@@ -197,6 +206,7 @@ private:
     std::vector<std::string> bypassAddresses;
     std::vector<std::string> subIndexedAddresses;
     std::vector<std::string> barrierAddresses;
+    std::vector<std::string> stepWords;
     bool                     digitAfterPrefixBypasses = true;
 
     juce::CriticalSection                            lock;

@@ -191,6 +191,7 @@
 #include "spatcore/effects/EffectsEngine.h"
 #include "spatcore/dsp/AcousticTap.h"
 #include "spatcore/ui/TypedValue.h"
+#include "spatcore/reverb/ReverbEngine.h"
 #include "spatcore/reverb/ReverbReturnProcessor.h"
 #include "spatcore/reverb/ReverbSendMatrix.h"
 #include "spatcore/dsp/AcousticSendMatrix.h"
@@ -2805,6 +2806,7 @@ static void testOscIngestQueueKeepsArrivalOrder()
     classifier.rules = { { "/in/", true } };
     classifier.subIndexedAddresses = { "/in/band" };
     classifier.barrierAddresses = { "/in/start" };
+    classifier.stepWords = { "inc", "dec" };
     OSCIngestQueue queue (std::move (classifier));
     queue.setMaxItemsPerTick (1000);
 
@@ -2817,6 +2819,50 @@ static void testOscIngestQueueKeepsArrivalOrder()
                                (int) juce::ByteOrder::bigEndianInt (bytes + d.getSize() - 4)));
                        });
     const auto push = [&queue] (juce::MemoryBlock d) { queue.push (std::move (d), "127.0.0.1", 9000, ConnectionMode::UDP); };
+
+    // A value and the same value with a fade time are two instructions: neither
+    // replaces the other, while each still gives way to a newer one of its kind.
+    {
+        push (message ("/in/level", "if", { 1, 10 }));
+        push (message ("/in/level", "iff", { 1, 20, 21 }));
+        push (message ("/in/level", "if", { 1, 30 }));
+        push (message ("/in/level", "iff", { 1, 40, 41 }));
+        queue.drainNow();
+        CHECK (seen.joinIntoString (",") == "/in/level 30,/in/level 41");
+        seen.clear();
+    }
+
+    // Steps are edits: every one arrives, in its place among the values.
+    {
+        const auto word = [] (const char* w) { return (int) juce::ByteOrder::bigEndianInt (w); };
+        push (message ("/in/level", "if", { 1, 10 }));
+        push (message ("/in/level", "isf", { 1, word ("dec\0"), 1 }));
+        push (message ("/in/level", "isf", { 1, word ("DEC\0"), 2 }));
+        push (message ("/in/level", "isf", { 1, word ("inc\0"), 3 }));
+        push (message ("/in/level", "isf", { 1, word ("abc\0"), 4 }));     // some other text: newest wins
+        push (message ("/in/level", "isf", { 1, word ("abc\0"), 5 }));
+        queue.drainNow();
+        CHECK (seen.joinIntoString (",") == "/in/level 10,/in/level 1,/in/level 2,/in/level 3,/in/level 5");
+        seen.clear();
+    }
+
+    // A command inside a bundle protects what was sent ahead of the bundle.
+    {
+        juce::MemoryOutputStream bundle;
+        bundle.write ("#bundle\0", 8);
+        bundle.writeInt64BigEndian (1);
+        for (const auto& element : { message ("/in/other", "if", { 9, 9 }), message ("/in/start", "i", { 1 }) })
+        {
+            bundle.writeIntBigEndian ((int) element.getSize());
+            bundle.write (element.getData(), element.getSize());
+        }
+        push (message ("/in/level", "if", { 1, 10 }));
+        push (bundle.getMemoryBlock());
+        push (message ("/in/level", "if", { 1, 30 }));
+        queue.drainNow();
+        CHECK (seen.size() == 3 && seen[0] == "/in/level 10" && seen[2] == "/in/level 30");
+        seen.clear();
+    }
 
     for (int channel = 1; channel <= 64; ++channel)
     {
@@ -5748,6 +5794,61 @@ static void testAcousticTapAccumulatesAndClamps()
 // number for both proves nothing.
 //==============================================================================
 
+/** A level that changes is faded, never cut (audit 2026-12-26, audio-R8). */
+static void testAcousticTapFadesLevelChanges()
+{
+    using namespace spatcore::dsp;
+
+    const double sr = 48000.0;
+    const int numSamples = 64;
+    const int lineLen = 1 << 14;
+
+    // A 100 Hz tone at 0.5, 7.3 ms down the line. Its own steepest step is
+    // 0.0065; the send switched off or on used to step by up to 0.5. The level
+    // that closes a cell comes with a zero delay and shelf, as a muted matrix
+    // entry does.
+    for (const float shelfDb : { 0.0f, -6.0f })
+    {
+        AcousticTapCell cell;
+        cell.prepare (sr, (int) (sr * 0.010));
+        std::vector<float> line ((size_t) lineLen, 0.0f);
+
+        float previous = 0.0f, largestStep = 0.0f, peakOpen = 0.0f, tailAfterClose = 0.0f;
+        std::int64_t counter = 0;
+        for (int block = 0; block < 240; ++block)
+        {
+            for (int i = 0; i < numSamples; ++i)
+                line[(size_t) ((counter + i) % lineLen)] =
+                    (float) (0.5 * std::sin (2.0 * 3.14159265358979 * 100.0 * (double) (counter + i) / sr));
+
+            // off, on, off at an arbitrary phase, on again at half, and off
+            const float level = block < 11 ? 0.0f : block < 83 ? 1.0f : block < 121 ? 0.0f : block < 190 ? 0.5f : 0.0f;
+            const bool muted = level == 0.0f;
+
+            std::vector<float> out ((size_t) numSamples, 0.0f);
+            if (! cell.isSilentAt (level))
+                processAcousticTap (cell, line.data(), lineLen, (int) (counter % lineLen), counter, numSamples,
+                                    muted ? 0.0f : 7.3f, muted ? 0.0f : shelfDb, level, sr, out.data());
+
+            for (const float v : out)
+            {
+                largestStep = std::fmax (largestStep, std::fabs (v - previous));
+                previous = v;
+                if (block > 60 && block < 83)
+                    peakOpen = std::fmax (peakOpen, std::fabs (v));
+                if (block > 83 + 960 / numSamples && block < 121)
+                    tailAfterClose = std::fmax (tailAfterClose, std::fabs (v));
+            }
+            counter += numSamples;
+        }
+
+        CHECK (peakOpen > 0.45f);            // it did open
+        CHECK (tailAfterClose == 0.0f);      // and close
+        CHECK (largestStep < 0.0085f);       // the tone's own slope, plus the fade's
+        CHECK (cell.isSilentAt (0.0f));
+    }
+}
+
 static void testAcousticTapFastPathMatchesGeneral()
 {
     using namespace spatcore::dsp;
@@ -5836,6 +5937,169 @@ static void testAcousticTapFastPathMatchesGeneral()
         // off-by-one sample is ~1e-2 here and was caught at 0.017.
         CHECK (maxDiff < 1.0e-4);
     }
+}
+
+static void testIrReverbIsSilentUntilItsIrIsLoaded()
+{
+    using namespace spatcore::reverb;
+
+    // The convolver's own default passes its input through: with no IR yet, or
+    // none at all, the dry sends came out about 16 dB louder than the reverb.
+    constexpr int nodes = 2, block = 256;
+    juce::AudioBuffer<float> in (nodes, block), out (nodes, block);
+    juce::Random random (1);
+    const auto peakOf = [&] (IRAlgorithm& ir, int blocks)
+    {
+        float peak = 0.0f;
+        for (int b = 0; b < blocks; ++b)
+        {
+            for (int n = 0; n < nodes; ++n)
+                for (int i = 0; i < block; ++i)
+                    in.setSample (n, i, random.nextFloat() - 0.5f);
+            out.clear();
+            ir.processBlock (in, out, block);
+            peak = juce::jmax (peak, out.getMagnitude (0, block));
+        }
+        return peak;
+    };
+
+    IRAlgorithm ir;
+    ir.prepare (48000.0, block, nodes);
+    CHECK (peakOf (ir, 200) == 0.0f);
+
+    // A decaying IR that starts after 100 ms: the reverb, once loaded, and never
+    // the input itself in the first blocks after loading.
+    juce::AudioBuffer<float> response (1, 48000);
+    response.clear();
+    for (int i = 4800; i < 48000; ++i)
+        response.setSample (0, i, (random.nextFloat() - 0.5f) * std::exp (-(float) i / 8000.0f));
+    ir.loadIRFromBuffer (juce::File(), std::move (response), 48000.0);
+
+    CHECK (peakOf (ir, 4) == 0.0f);    // under 25 ms: nothing can have come back yet
+    float peak = 0.0f;
+    for (int wait = 0; wait < 200 && peak < 0.001f; ++wait)
+    {
+        juce::Thread::sleep (10);
+        peak = peakOf (ir, 20);
+    }
+    CHECK (peak > 0.001f);
+
+    // The buffer size changes: everything is rebuilt, from the IR it kept
+    ir.prepare (48000.0, block, nodes);
+    CHECK (peakOf (ir, 4) == 0.0f);
+}
+
+static void testReverbEngineResetForgetsTheTail()
+{
+    using namespace spatcore::reverb;
+
+    constexpr int nodes = 2, block = 256;
+    ReverbEngine engine;
+    engine.prepareToPlay (48000.0, block, nodes);
+    engine.setAlgorithmType (ReverbEngine::FDN);
+    AlgorithmParameters parameters;
+    parameters.rt60 = 5.0f;
+    engine.setAlgorithmParameters (parameters);
+
+    std::vector<float> data ((size_t) block);
+    juce::Random random (2);
+    const auto run = [&] (int blocks, bool noise)
+    {
+        float peak = 0.0f;
+        for (int b = 0; b < blocks; ++b)
+        {
+            for (int n = 0; n < nodes; ++n)
+            {
+                for (auto& v : data)
+                    v = noise ? random.nextFloat() - 0.5f : 0.0f;
+                engine.pushNodeInput (n, data.data(), block);
+            }
+            juce::Thread::sleep (6);
+            for (int n = 0; n < nodes; ++n)
+            {
+                engine.pullNodeOutput (n, data.data(), block);
+                for (auto v : data)
+                    peak = juce::jmax (peak, std::abs (v));
+            }
+        }
+        return peak;
+    };
+
+    engine.startProcessing();
+    CHECK (run (100, true) > 0.01f);
+    engine.stopProcessing();
+    engine.reset();
+    engine.startProcessing();
+    CHECK (run (40, false) == 0.0f);      // was the old passage, at nearly its level
+    CHECK (run (100, true) > 0.01f);      // and it still works
+    engine.stopProcessing();
+}
+
+/** A show with no IR, or whose IR is missing, must not keep the previous
+    show's (audit 2026-12-26, audio-R6): there was no way to take one out. */
+static void testReverbEngineUnloadsItsIr()
+{
+    using namespace spatcore::reverb;
+
+    constexpr int block = 256;
+    const juce::TemporaryFile wav (".wav");
+    {
+        juce::AudioBuffer<float> response (1, 24000);
+        juce::Random random (3);
+        for (int i = 0; i < response.getNumSamples(); ++i)
+            response.setSample (0, i, (random.nextFloat() - 0.5f) * std::exp (-(float) i / 6000.0f));
+        std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::FileOutputStream> (wav.getFile());
+        auto writer = juce::WavAudioFormat().createWriterFor (stream, juce::AudioFormatWriterOptions()
+                                                                          .withSampleRate (48000.0)
+                                                                          .withNumChannels (1)
+                                                                          .withBitsPerSample (24));
+        CHECK (writer != nullptr);
+        if (writer == nullptr)
+            return;
+        writer->writeFromAudioSampleBuffer (response, 0, response.getNumSamples());
+    }
+
+    ReverbEngine engine;
+    engine.prepareToPlay (48000.0, block, 1);
+    engine.setAlgorithmType (ReverbEngine::IR);
+    engine.startProcessing();
+
+    std::vector<float> data ((size_t) block);
+    juce::Random random (4);
+    const auto peakOver = [&] (int blocks)
+    {
+        float peak = 0.0f;
+        for (int b = 0; b < blocks; ++b)
+        {
+            for (auto& v : data)
+                v = random.nextFloat() - 0.5f;
+            engine.pushNodeInput (0, data.data(), block);
+            juce::Thread::sleep (6);
+            engine.pullNodeOutput (0, data.data(), block);
+            for (auto v : data)
+                peak = juce::jmax (peak, std::abs (v));
+        }
+        return peak;
+    };
+
+    engine.loadIRFile (wav.getFile());
+    CHECK (engine.getRequestedIRFile() == wav.getFile());
+    float peak = 0.0f;
+    for (int wait = 0; wait < 20 && peak < 0.001f; ++wait)
+        peak = peakOver (20);
+    CHECK (peak > 0.001f);
+
+    engine.unloadIR();
+    CHECK (engine.getRequestedIRFile() == juce::File());
+    peakOver (60);                        // the fade, 50 ms, and what was queued
+    CHECK (peakOver (40) == 0.0f);
+
+    engine.loadIRFile (wav.getFile());    // and it takes the next one
+    peak = 0.0f;
+    for (int wait = 0; wait < 20 && peak < 0.001f; ++wait)
+        peak = peakOver (20);
+    CHECK (peak > 0.001f);
+    engine.stopProcessing();
 }
 
 static void testReverbReturnProcessorMatrixStride()
@@ -15572,6 +15836,11 @@ static void testEffectsEngineUnroutedChannelsStillRun()
     rig.core.setFeedMatrices (rig.delays.data(), rig.levels.data(), rig.hf.data(),
                               rig.stride, rig.nSrc, rig.nFx);
 
+    // A send that opens in a running engine fades in over 20 ms, 15 of these
+    // blocks; the ledger is counted after it.
+    for (int b = 0; b < 16; ++b)
+        CHECK (rig.callbackSilent() == 1);
+
     CHECK (rig.callbackOn (0, signal.data()) == 1);
     CHECK (rig.callbackSilent() == 1);
 
@@ -16324,6 +16593,10 @@ int main()
         testAcousticTapAirAbsorptionShelf();
         testAcousticTapAccumulatesAndClamps();
         testAcousticTapFastPathMatchesGeneral();
+        testAcousticTapFadesLevelChanges();
+        testIrReverbIsSilentUntilItsIrIsLoaded();
+        testReverbEngineUnloadsItsIr();
+        testReverbEngineResetForgetsTheTail();
         testReverbReturnProcessorMatrixStride();
         testReverbReturnProcessorAccumulatesOntoDirect();
         testReverbReturnProcessorPerOutputDelay();

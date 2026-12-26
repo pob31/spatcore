@@ -28,9 +28,31 @@ struct AcousticTapCell
     WFSHighShelfFilter  shelf;
     bool                shelfEngaged = false;
 
+    /** The gain glides to each new level over kGainRampSeconds, one 50 Hz matrix
+        update, so a stream of levels joins up and a mute or a send switched on
+        or off does not cut the signal in mid-cycle. Only the first block after a
+        prepare() or a reset() opens at once: nothing was sounding before it. */
+    float               gain = 0.0f;
+    float               gainTarget = 0.0f;
+    float               gainStep = 0.0f;
+    int                 gainSamplesLeft = 0;
+    int                 gainRampSamples = 960;
+
+    static constexpr double kGainRampSeconds = 0.020;
+    static constexpr float  kSilentLevel = 0.0001f;
+
+    /** True when a cell at this level has nothing to add: its owner may skip
+        it. A cell that was just closed is not silent until its fade is over. */
+    bool isSilentAt (float level) const noexcept
+    {
+        return ! (level > kSilentLevel) && gainTarget == 0.0f && gainSamplesLeft == 0;
+    }
+
     /** Call once per sample-rate change, before any processing. */
     void prepare (double sampleRate, int smoothingWindowSamples)
     {
+        gainRampSamples = (int) (sampleRate * kGainRampSeconds) > 1 ? (int) (sampleRate * kGainRampSeconds) : 1;
+        resetGain();
         smoother.prepare (smoothingWindowSamples, DelayTargetSmoother::longestRamp (sampleRate));
         shelf.prepare (sampleRate);
         shelf.setGainDb (0.0f);
@@ -42,6 +64,39 @@ struct AcousticTapCell
         smoother.reset();
         shelf.reset();
         shelfEngaged = false;
+        resetGain();
+    }
+
+    void setGainTarget (float level) noexcept
+    {
+        if (! (level > kSilentLevel))
+            level = 0.0f;                                     // also catches NaN
+        if (level == gainTarget)
+            return;
+        gainTarget = level;
+        gainSamplesLeft = gainRampSamples;
+        gainStep = (gainTarget - gain) / (float) gainRampSamples;
+    }
+
+    void settleGain() noexcept
+    {
+        gain = gainTarget;
+        gainSamplesLeft = 0;
+    }
+
+    /** The gain for the next sample. */
+    float nextGain() noexcept
+    {
+        if (gainSamplesLeft > 0)
+            gain = --gainSamplesLeft == 0 ? gainTarget : gain + gainStep;
+        return gain;
+    }
+
+private:
+    void resetGain() noexcept
+    {
+        gain = gainTarget = gainStep = 0.0f;
+        gainSamplesLeft = 0;
     }
 };
 
@@ -57,7 +112,10 @@ struct AcousticTapCell
     @param numSamples       block length
     @param delayMs          geometry-derived propagation delay, milliseconds
     @param hfGainDb         air-absorption shelf gain, dB (<= 0; 0 = bypass)
-    @param level            linear send/return gain
+    @param level            linear send/return gain; a change is faded, and a
+                            level of 0 closes the cell where it stands - the
+                            delay and the shelf that come with it are ignored,
+                            since a muted cell's matrix entries are all 0
     @param sampleRate       device sample rate
     @param dest             accumulation target, numSamples long
     @param allowFastPath    tests pass false to force the general loop and use
@@ -68,11 +126,13 @@ struct AcousticTapCell
     sample-identical to the plain `dest[s] += src[s] * level` matrix this
     replaced, which is what the null test asserts.
 
-    Two loops, one meaning: when the smoothed delay has settled to a constant
-    (a static source between 50 Hz matrix updates - most blocks), the ring is
-    walked in contiguous runs at a fixed fractional offset, which vectorises and
-    collapses to a plain MAC at a whole-sample delay with no shelf. The general
-    loop runs while the delay is moving or a teleport envelope is open.
+    Two loops, one meaning: when the smoothed delay and the gain have settled
+    to a constant (a static source between 50 Hz matrix updates - most blocks),
+    the ring is walked in contiguous runs at a fixed fractional offset, which
+    vectorises and collapses to a plain MAC at a whole-sample delay with no
+    shelf. The general
+    loop runs while the delay or the gain is moving, or a teleport envelope is
+    open.
     `DelayTargetSmoother::isSteadyFrom` is conservative, so the two paths agree
     sample for sample and there is no seam to hear at the crossover.
 */
@@ -99,10 +159,27 @@ inline void processAcousticTap (AcousticTapCell& cell,
     if (delaySamples >= static_cast<float> (delayLineLength))
         delaySamples = static_cast<float> (delayLineLength - 1);
 
-    cell.smoother.observe (delaySamples, sampleCounter);
+    const bool wasSilent = cell.isSilentAt (0.0f);
+    cell.setGainTarget (level);
+    if (sampleCounter == 0)
+        cell.settleGain();
+    const bool closing = cell.gainTarget == 0.0f;
 
-    const bool useShelf = (hfGainDb < -0.005f);
-    if (useShelf)
+    if (closing && wasSilent)
+        return;
+
+    // A cell that opens has no past to glide from: its delay starts in place
+    if (wasSilent)
+        cell.smoother.reset();
+    if (! closing)
+        cell.smoother.observe (delaySamples, sampleCounter);
+
+    const bool useShelf = closing ? cell.shelfEngaged : hfGainDb < -0.005f;
+    if (closing)
+    {
+        // fades out as it was
+    }
+    else if (useShelf)
     {
         if (! cell.shelfEngaged)
         {
@@ -116,7 +193,7 @@ inline void processAcousticTap (AcousticTapCell& cell,
         cell.shelfEngaged = false;
     }
 
-    // ---- Steady state: constant delay, unity gain, no teleport in flight ----
+    // ---- Steady state: constant delay and gain, no teleport in flight ----
     //
     // A static source between 50 Hz matrix updates sits here for most blocks,
     // and it is worth a lot: the general loop below spends most of its time in
@@ -129,7 +206,8 @@ inline void processAcousticTap (AcousticTapCell& cell,
     // would have produced exactly this constant, so the two agree sample for
     // sample and there is no fast/slow seam to hear.
     float steadyDelay = 0.0f;
-    if (allowFastPath && cell.smoother.isSteadyFrom (sampleCounter, steadyDelay))
+    level = cell.gainTarget;
+    if (allowFastPath && cell.gainSamplesLeft == 0 && cell.smoother.isSteadyFrom (sampleCounter, steadyDelay))
     {
         // Read position of the block's first sample, in the SAME floor
         // convention as the general loop: pos = blockStart - delay, wrapped
@@ -215,7 +293,8 @@ inline void processAcousticTap (AcousticTapCell& cell,
         return;
     }
 
-    // ---- General path: the delay is moving, or a teleport envelope is open ----
+    // ---- General path: the delay or the gain is moving, or a teleport
+    //      envelope is open ----
     for (int s = 0; s < numSamples; ++s)
     {
         const auto smoothed = cell.smoother.smoothedAt (sampleCounter + s);
@@ -235,7 +314,7 @@ inline void processAcousticTap (AcousticTapCell& cell,
         if (useShelf)
             v = cell.shelf.processSample (v);
 
-        dest[s] += v * level * smoothed.gain;
+        dest[s] += v * cell.nextGain() * smoothed.gain;
     }
 }
 

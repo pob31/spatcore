@@ -392,6 +392,10 @@ void PatchMatrixComponent::mouseDown(const juce::MouseEvent& e)
 
     if (isScrollGesture)
     {
+        // The first finger had begun a patch where it landed
+        cancelPatchOperation();
+        touchesScrolled = e.source.isTouch() && currentMode != Mode::Scrolling;
+
         dragStartPos = e.position.toInt();
         scrollStartOffset = juce::Point<int>(scrollOffsetX, scrollOffsetY);
         isDraggingToScroll = true;
@@ -400,13 +404,22 @@ void PatchMatrixComponent::mouseDown(const juce::MouseEvent& e)
     }
 
     // Patching or testing mode with left click
-    if (e.mods.isLeftButtonDown())
+    if (e.mods.isLeftButtonDown() && !touchesScrolled)
     {
         auto cell = getCellAtPosition(e.position);
 
         if (currentMode == Mode::Patching && cell.x >= 0 && cell.y >= 0)
         {
-            startPatchOperation(cell);
+            if (e.source.isTouch() && isPatchActive(cell.y, cell.x) && !isChannelUsedByBinaural(cell.x))
+            {
+                // A second finger may still make this a scroll
+                patchDragState.startCell = patchDragState.currentCell = cell;
+                patchDragState.isActive = patchDragState.isRemoval = true;
+            }
+            else
+            {
+                startPatchOperation(cell);
+            }
         }
         else if (currentMode == Mode::Testing)
         {
@@ -459,7 +472,7 @@ void PatchMatrixComponent::mouseDrag(const juce::MouseEvent& e)
         return;
     }
 
-    if (currentMode == Mode::Patching && patchDragState.isActive)
+    if (currentMode == Mode::Patching && patchDragState.isActive && !patchDragState.isRemoval)
     {
         // Update patch drag
         auto cell = getCellAtPosition(e.position);
@@ -472,6 +485,9 @@ void PatchMatrixComponent::mouseUp(const juce::MouseEvent& e)
     if (e.source.isTouch())
         touchFingerCount = juce::jmax(0, touchFingerCount - 1);
 
+    if (touchFingerCount == 0)
+        touchesScrolled = false;
+
     if (isDraggingToScroll)
     {
         isDraggingToScroll = false;
@@ -481,7 +497,17 @@ void PatchMatrixComponent::mouseUp(const juce::MouseEvent& e)
 
     if (currentMode == Mode::Patching && patchDragState.isActive)
     {
-        commitPatchOperation();
+        if (patchDragState.isRemoval)
+        {
+            const auto cell = patchDragState.startCell;
+            cancelPatchOperation();
+            if (getCellAtPosition(e.position) == cell)
+                removePatchAt(cell);
+        }
+        else
+        {
+            commitPatchOperation();
+        }
     }
 
     // In testing mode, stop test signal on release unless hold is enabled
@@ -655,7 +681,7 @@ void PatchMatrixComponent::valueTreePropertyChanged(juce::ValueTree& tree,
     {
         updateChannelCounts();
 
-        if (config.hostManagesRows)
+        if (config.hostManagesRows || (config.loadInProgress != nullptr && config.loadInProgress()))
         {
             // The host rewrote patchData in the same operation — just track
             // the new dimensions; never prune-and-save a stale copy back.
@@ -709,7 +735,7 @@ void PatchMatrixComponent::valueTreeChildAdded(juce::ValueTree& parent, juce::Va
     // Check if this is an input/output channel being added
     if (parent == channelsTree)
     {
-        if (config.hostManagesRows)
+        if (config.hostManagesRows || (config.loadInProgress != nullptr && config.loadInProgress()))
         {
             // The host inserts the new channel's patch row itself (its
             // patchData write follows and is mirrored there) — auto-patching
@@ -728,6 +754,12 @@ void PatchMatrixComponent::valueTreeChildAdded(juce::ValueTree& parent, juce::Va
         std::set<int> usedHW;
         for (const auto& p : patches)
             usedHW.insert(p.hardwareChannel);
+
+        // The headphones' pair is taken too: the binaural mix replaces what is there
+        updateBinauralChannels();
+        for (int hw = 0; hw < numHardwareChannels; ++hw)
+            if (isChannelUsedByBinaural(hw))
+                usedHW.insert(hw);
 
         // Detect offset pattern from existing patches (e.g., all shifted by +16)
         int detectedOffset = 0;
@@ -808,7 +840,7 @@ void PatchMatrixComponent::valueTreeChildRemoved(juce::ValueTree& parent, juce::
     {
         updateChannelCounts();
 
-        if (config.hostManagesRows)
+        if (config.hostManagesRows || (config.loadInProgress != nullptr && config.loadInProgress()))
         {
             // The host removes exactly the deleted channel's row itself (a
             // MIDDLE row when numbers have gaps); pruning by count here would
@@ -1424,27 +1456,32 @@ void PatchMatrixComponent::startPatchOperation(juce::Point<int> cell)
     // Check if clicking on existing patch to remove it
     if (existingPatch)
     {
-        if (onBeforeUserPatchEdit)
-            onBeforeUserPatchEdit();
-
         // Single click to remove
-        patches.erase(
-            std::remove_if(patches.begin(), patches.end(),
-                [cell](const PatchPoint& p) {
-                    return p.wfsChannel == cell.y && p.hardwareChannel == cell.x;
-                }),
-            patches.end()
-        );
-
         patchDragState.isActive = false;
-        savePatchesToValueTree();
-        repaint();
+        removePatchAt(cell);
     }
     else
     {
         // Start drag for new patch
         updatePatchDrag(cell);
     }
+}
+
+void PatchMatrixComponent::removePatchAt(juce::Point<int> cell)
+{
+    if (onBeforeUserPatchEdit)
+        onBeforeUserPatchEdit();
+
+    patches.erase(
+        std::remove_if(patches.begin(), patches.end(),
+            [cell](const PatchPoint& p) {
+                return p.wfsChannel == cell.y && p.hardwareChannel == cell.x;
+            }),
+        patches.end()
+    );
+
+    savePatchesToValueTree();
+    repaint();
 }
 
 void PatchMatrixComponent::updatePatchDrag(juce::Point<int> currentCell)
@@ -1531,7 +1568,7 @@ void PatchMatrixComponent::commitPatchOperation()
 
 void PatchMatrixComponent::cancelPatchOperation()
 {
-    patchDragState.isActive = false;
+    patchDragState.isActive = patchDragState.isRemoval = false;
     patchDragState.startCell = {-1, -1};
     patchDragState.currentCell = {-1, -1};
     patchDragState.previewPatches.clear();

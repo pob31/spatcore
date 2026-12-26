@@ -35,6 +35,10 @@ OSCIngestQueue::OSCIngestQueue (Classifier classifierIn)
         if (address.isNotEmpty())
             barrierAddresses.push_back (address.toStdString());
 
+    for (const auto& word : classifierIn.stepWords)
+        if (word.isNotEmpty())
+            stepWords.push_back (word.toLowerCase().toStdString());
+
     // Drain at a fixed cadence on the MessageManager thread. This
     // guarantees the GUI gets idle slices between batches, which
     // callAsync-on-demand draining cannot (each call piles onto the MM
@@ -78,6 +82,20 @@ bool OSCIngestQueue::addressIsOneOf (const std::vector<std::string>& addresses,
     // The terminating null is compared too, so a longer address is no match.
     for (const auto& a : addresses)
         if (static_cast<int> (a.size()) < dataSize && std::memcmp (data, a.c_str(), a.size() + 1) == 0)
+            return true;
+    return false;
+}
+
+bool OSCIngestQueue::holdsABarrier (const char* data, int dataSize) const noexcept
+{
+    if (dataSize < 8 || std::memcmp (data, "#bundle", 8) != 0)
+        return addressIsOneOf (barrierAddresses, data, dataSize);
+
+    // A command sent in a bundle reads the values sent ahead of the bundle too.
+    // Every element, nested ones included, starts on a 4-byte boundary; an
+    // argument that happens to spell an address only costs a replacement.
+    for (int i = 16; i < dataSize; i += 4)
+        if (data[i] == '/' && addressIsOneOf (barrierAddresses, data + i, dataSize - i))
             return true;
     return false;
 }
@@ -156,6 +174,23 @@ bool OSCIngestQueue::tryClassify (const char* data, int dataSize,
 
     const int channelId = readBigEndianInt32 (data + argStart);
 
+    // "<channel> inc <amount>": a step from the value as it stands, not a newer
+    // version of the last one.
+    if (typeTagStart + 2 < tagEnd && data[typeTagStart + 2] == 's')
+    {
+        const char* text = data + argStart + 4;
+        const int room = dataSize - (argStart + 4);
+        for (const auto& word : stepWords)
+        {
+            const int length = static_cast<int> (word.size());
+            bool same = length < room && text[length] == '\0';
+            for (int i = 0; same && i < length; ++i)
+                same = (text[i] >= 'A' && text[i] <= 'Z' ? text[i] + ('a' - 'A') : text[i]) == word[(size_t) i];
+            if (same)
+                return false;
+        }
+    }
+
     const bool hasSubIndex = addressIsOneOf (subIndexedAddresses, data, dataSize);
 
     // The sub-index is the second argument; the first took four bytes.
@@ -167,6 +202,10 @@ bool OSCIngestQueue::tryClassify (const char* data, int dataSize,
     if (addr.isEmpty())
         return false;
     outKey = addr + "|" + juce::String (channelId);
+
+    // The argument types too: a value and the same value with a fade time are two
+    // instructions, "start at -60" and "go to 0 in 3 s", not two versions of one.
+    outKey += safeStringFromBytes (data + typeTagStart, tagEnd - typeTagStart);
     if (hasSubIndex)
         outKey += "|" + juce::String (readBigEndianInt32 (data + argStart + 4));
     return true;
@@ -182,9 +221,8 @@ void OSCIngestQueue::push (juce::MemoryBlock data,
         static_cast<const char*> (data.getData()),
         static_cast<int> (data.getSize()),
         coalesceKey);
-    const bool isBarrier = addressIsOneOf (barrierAddresses,
-                                           static_cast<const char*> (data.getData()),
-                                           static_cast<int> (data.getSize()));
+    const bool isBarrier = holdsABarrier (static_cast<const char*> (data.getData()),
+                                          static_cast<int> (data.getSize()));
 
     {
         const juce::ScopedLock sl (lock);

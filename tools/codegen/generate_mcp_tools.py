@@ -405,7 +405,7 @@ def detect_band_placeholder(variable: str) -> bool:
 # -------------------------------------------------------------------- enums
 
 # Pattern for "Label Name (N)" enum entries.
-_ENUM_WITH_ID_RE = re.compile(r"^(.*?)\s*\((\d+)\)\s*$")
+_ENUM_WITH_ID_RE = re.compile(r"^(.*?)\s*\((-?\d+)\)\s*$")
 
 
 def parse_enum(enum_str: str) -> tuple[list[str], dict[str, int] | None]:
@@ -449,6 +449,27 @@ def parse_enum(enum_str: str) -> tuple[list[str], dict[str, int] | None]:
             items.append(slug if slug else item)
             mapping[items[-1]] = len(items) - 1
     return items, (mapping if has_ids else None)
+
+
+def check_positional_enum(row: "CSVRow", items: list[str],
+                          enum_map: dict[str, int] | None) -> None:
+    """Refuse a menu whose labels cannot be numbered 0, 1, 2...
+
+    Without "(N)" ids the label's position is the value it stores, so Min must be
+    0 and Max the last position. A list that starts at -1 or skips reserved
+    numbers used to be numbered from 0 all the same, and the tool stored another
+    label's value while reporting success.
+    """
+    if not items or enum_map is not None:
+        return
+    try:
+        lo, hi = float(row.min), float(row.max)
+    except ValueError:
+        return
+    if lo != 0 or hi != len(items) - 1:
+        raise ValueError(
+            f"{row.csv_file}: {row.variable} has {len(items)} labels for the range "
+            f"{row.min}..{row.max}; give each its stored value, as in 'Label (N)'")
 
 
 # ----------------------------------------------------------------- ignore/tier
@@ -1075,6 +1096,7 @@ def process_row(row: CSVRow,
             return None, None, None  # silently dedup; the family has one tool
 
     enum_items, enum_map = parse_enum(row.enum)
+    check_positional_enum(row, enum_items, enum_map)
 
     tool_name, nudge_name = derive_tool_name(row, csv_namespace)
 

@@ -48,11 +48,40 @@ bool MCPChangeRecordBuffer::removeAt (int index, ChangeRecord& out)
     return true;
 }
 
-std::vector<ChangeRecord> MCPChangeRecordBuffer::getRecent (int n) const
+void MCPChangeRecordBuffer::insertAt (int index, ChangeRecord record)
 {
     const juce::ScopedLock sl (lock);
 
-    if (n < 0 || n >= static_cast<int> (records.size()))
+    if (static_cast<int> (records.size()) >= cap)
+    {
+        records.pop_front();
+        --index;
+    }
+    records.insert (records.begin() + juce::jlimit (0, static_cast<int> (records.size()), index), std::move (record));
+}
+
+int MCPChangeRecordBuffer::markNotUndoable (std::function<bool (const ChangeRecord&)> predicate)
+{
+    const juce::ScopedLock sl (lock);
+    int count = 0;
+    for (auto& rec : records)
+        if (rec.undoable && predicate (rec))
+        {
+            rec.undoable = false;
+            ++count;
+        }
+    return count;
+}
+
+std::vector<ChangeRecord> MCPChangeRecordBuffer::getRecent (int n, int* firstIndex) const
+{
+    const juce::ScopedLock sl (lock);
+
+    const int total = static_cast<int> (records.size());
+    if (firstIndex != nullptr)
+        *firstIndex = n < 0 || n >= total ? 0 : total - n;
+
+    if (n < 0 || n >= total)
         return std::vector<ChangeRecord> (records.begin(), records.end());
 
     return std::vector<ChangeRecord> (records.end() - n, records.end());

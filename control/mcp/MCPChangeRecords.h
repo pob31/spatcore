@@ -132,8 +132,18 @@ public:
         the index is out of range. */
     bool removeAt (int index, ChangeRecord& out);
 
-    /** Snapshot of the last `n` records (most recent last). Pass -1 for all. */
-    std::vector<ChangeRecord> getRecent (int n = -1) const;
+    /** Put a record back at the index it was removed from. Past the end it goes
+        last; a full buffer drops its oldest entry. */
+    void insertAt (int index, ChangeRecord record);
+
+    /** Snapshot of the last `n` records (most recent last). Pass -1 for all.
+        `firstIndex` receives the index of the first one, for a caller that
+        names records by index: read under the same lock. */
+    std::vector<ChangeRecord> getRecent (int n = -1, int* firstIndex = nullptr) const;
+
+    /** Clear `undoable` on every record the predicate picks, and return how
+        many there were: what they name is no longer what they wrote to. */
+    int markNotUndoable (std::function<bool (const ChangeRecord&)> predicate);
 
     /** Visit records newest → oldest under the buffer's internal lock,
         stopping when the visitor returns false. Used by the undo listener

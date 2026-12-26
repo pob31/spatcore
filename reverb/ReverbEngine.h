@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_audio_basics/juce_audio_basics.h>
+#include <juce_audio_formats/juce_audio_formats.h>   // loadIRFile
 #include "../rt/AudioThreadStart.h"
 #include "../rt/LockFreeRingBuffer.h"
 #include "ReverbAlgorithm.h"
@@ -96,20 +97,7 @@ public:
             nodeOutputBuffers.back()->setSize (ringSize);
         }
 
-        // Pre-fill output ring buffers with silence for an initial cushion that
-        // absorbs engine-thread scheduling jitter. Bounded to ~16 ms (with a
-        // floor of one full internal block) so it never balloons the wet-path
-        // latency or overflows the ring as internalBlockSize grows — the floor
-        // also guards the integer division from flooring to 0 at large blocks.
-        {
-            std::vector<float> silence (static_cast<size_t> (internalBlockSize), 0.0f);
-            const int cushionSamples = juce::jmax (internalBlockSize,
-                                                   static_cast<int> (sampleRate * 0.016));
-            const int prefillBlocks = juce::jmax (1, cushionSamples / internalBlockSize);
-            for (auto& buf : nodeOutputBuffers)
-                for (int b = 0; b < prefillBlocks; ++b)
-                    buf->write (silence.data(), internalBlockSize);
-        }
+        writeOutputCushion();
 
         // Working buffers for internal processing
         nodeInputBlock.setSize (numNodes, internalBlockSize);
@@ -167,17 +155,25 @@ public:
     }
 
     /**
-        Reset all internal state to silence.
+        Reset all internal state to silence, ready to start again: a tail held
+        while stopped would otherwise resume, at its old level, at the next start.
+        Call it with the thread stopped and the audio callback held out.
     */
     void reset()
     {
+        jassert (! isThreadRunning());
+
         for (auto& buf : nodeInputBuffers)
             buf->reset();
         for (auto& buf : nodeOutputBuffers)
             buf->reset();
+        writeOutputCushion();
 
-        if (algorithm)
-            algorithm->reset();
+        {
+            const juce::SpinLock::ScopedLockType lock (algorithmLock);
+            if (algorithm)
+                algorithm->reset();
+        }
 
         preProcessor.reset();
         postProcessor.reset();
@@ -510,6 +506,27 @@ public:
         reader->read (&buffer, 0, numSamples, 0, true, false);
         double fileSR = reader->sampleRate;
 
+        setPendingIR (std::move (buffer), file, fileSR);
+    }
+
+    /** Take the IR out again, through the same fade: the IR algorithm is silent
+        until another one is loaded. For a show with no IR file, or one whose
+        file is missing, which used to keep the previous show's. */
+    void unloadIR()
+    {
+        setPendingIR ({}, {}, 0.0);
+    }
+
+    /** The IR the engine holds for its algorithm, or an empty File. */
+    juce::File getRequestedIRFile()
+    {
+        std::lock_guard<std::mutex> lock (pendingIRMutex);
+        return pendingIRFile;
+    }
+
+private:
+    void setPendingIR (juce::AudioBuffer<float>&& buffer, const juce::File& file, double fileSR)
+    {
         // Store the IR for the engine thread to pick up during fade. The
         // buffer is RETAINED (copied at use, not moved) so a later backend
         // switch can rebuild a fresh algorithm without a UI re-push.
@@ -526,6 +543,7 @@ public:
             fadeState.store (FadingOut, std::memory_order_release);
     }
 
+public:
     /** Set IR parameters (trim, length). Only effective for IR algorithm.
         Values are retained so rebuilt instances (backend switches) get them
         re-applied without a UI re-push. */
@@ -1129,6 +1147,21 @@ private:
         }
 #endif
         return std::make_unique<SDNAlgorithm>();
+    }
+
+    /** Pre-fill the output rings with silence, a cushion that absorbs the engine
+        thread's scheduling jitter. Bounded to ~16 ms (with a floor of one full
+        internal block) so it never balloons the wet-path latency or overflows the
+        ring as internalBlockSize grows; the floor also guards the integer
+        division from flooring to 0 at large blocks. */
+    void writeOutputCushion()
+    {
+        std::vector<float> silence (static_cast<size_t> (internalBlockSize), 0.0f);
+        const int cushionSamples = juce::jmax (internalBlockSize, static_cast<int> (sampleRate * 0.016));
+        const int prefillBlocks = juce::jmax (1, cushionSamples / internalBlockSize);
+        for (auto& buf : nodeOutputBuffers)
+            for (int b = 0; b < prefillBlocks; ++b)
+                buf->write (silence.data(), internalBlockSize);
     }
 
     /** Creates, prepares and installs the algorithm for `type`, re-applying
