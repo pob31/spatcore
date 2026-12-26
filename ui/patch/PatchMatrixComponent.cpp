@@ -729,6 +729,12 @@ void PatchMatrixComponent::valueTreeChildAdded(juce::ValueTree& parent, juce::Va
         for (const auto& p : patches)
             usedHW.insert(p.hardwareChannel);
 
+        // The headphones' pair is taken too: the binaural mix replaces what is there
+        updateBinauralChannels();
+        for (int hw = 0; hw < numHardwareChannels; ++hw)
+            if (isChannelUsedByBinaural(hw))
+                usedHW.insert(hw);
+
         // Detect offset pattern from existing patches (e.g., all shifted by +16)
         int detectedOffset = 0;
         bool offsetConsistent = !patches.empty();

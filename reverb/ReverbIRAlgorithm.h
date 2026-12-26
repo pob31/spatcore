@@ -40,6 +40,17 @@ public:
         {
             convolvers.push_back (std::make_unique<juce::dsp::Convolution>(
                 juce::dsp::Convolution::NonUniform { 2048 }, convolutionQueue));
+
+            // A new Convolution holds a unit impulse, which passes the input
+            // through, and an IR takes up to a second to arrive from the loading
+            // thread. The reverb is silent meanwhile, and for good without an IR.
+            // Loaded before prepare(), it is in place from the first block.
+            juce::AudioBuffer<float> silence (1, 1);
+            silence.clear();
+            convolvers.back()->loadImpulseResponse (std::move (silence), sr,
+                                                    juce::dsp::Convolution::Stereo::no,
+                                                    juce::dsp::Convolution::Trim::no,
+                                                    juce::dsp::Convolution::Normalise::no);
             convolvers.back()->prepare (spec);
 
             processBuffers.push_back (juce::AudioBuffer<float> (1, maxBlockSize));

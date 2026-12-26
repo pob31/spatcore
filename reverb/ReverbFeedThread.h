@@ -113,6 +113,13 @@ public:
         notify();
     }
 
+    /** Forget the send delay lines before the next batch: up to a second of what
+        was playing when processing stopped. */
+    void requestClear()
+    {
+        clearRequested.store(true, std::memory_order_release);
+    }
+
     void setMuted(bool muted)
     {
         isMuted.store(muted, std::memory_order_relaxed);
@@ -217,6 +224,9 @@ private:
             for (int ch = 0; ch < numInputs && ch < (int)inputBuffers.size(); ++ch)
                 inputBuffers[ch]->readWithPosition(readPositions[ch], inputBlocks.getWritePointer(ch), numSamples);
 
+            if (clearRequested.exchange(false, std::memory_order_acquire))
+                sendMatrix.reset();
+
             // Publish this batch into the per-source delay lines. Done even when
             // muted, so unmuting does not replay stale history.
             sendMatrix.writeInputs(inputBlocks, numSamples);
@@ -305,6 +315,7 @@ private:
     int reverbSRRatio = 1;
     std::atomic<bool> dataReady{false};
     std::atomic<bool> isMuted{false};
+    std::atomic<bool> clearRequested{false};
 
     // Always-on duty telemetry (see accessors above)
     std::atomic<float> lastBatchUs{0.0f};

@@ -191,6 +191,7 @@
 #include "spatcore/effects/EffectsEngine.h"
 #include "spatcore/dsp/AcousticTap.h"
 #include "spatcore/ui/TypedValue.h"
+#include "spatcore/reverb/ReverbEngine.h"
 #include "spatcore/reverb/ReverbReturnProcessor.h"
 #include "spatcore/reverb/ReverbSendMatrix.h"
 #include "spatcore/dsp/AcousticSendMatrix.h"
@@ -5836,6 +5837,102 @@ static void testAcousticTapFastPathMatchesGeneral()
         // off-by-one sample is ~1e-2 here and was caught at 0.017.
         CHECK (maxDiff < 1.0e-4);
     }
+}
+
+static void testIrReverbIsSilentUntilItsIrIsLoaded()
+{
+    using namespace spatcore::reverb;
+
+    // The convolver's own default passes its input through: with no IR yet, or
+    // none at all, the dry sends came out about 16 dB louder than the reverb.
+    constexpr int nodes = 2, block = 256;
+    juce::AudioBuffer<float> in (nodes, block), out (nodes, block);
+    juce::Random random (1);
+    const auto peakOf = [&] (IRAlgorithm& ir, int blocks)
+    {
+        float peak = 0.0f;
+        for (int b = 0; b < blocks; ++b)
+        {
+            for (int n = 0; n < nodes; ++n)
+                for (int i = 0; i < block; ++i)
+                    in.setSample (n, i, random.nextFloat() - 0.5f);
+            out.clear();
+            ir.processBlock (in, out, block);
+            peak = juce::jmax (peak, out.getMagnitude (0, block));
+        }
+        return peak;
+    };
+
+    IRAlgorithm ir;
+    ir.prepare (48000.0, block, nodes);
+    CHECK (peakOf (ir, 200) == 0.0f);
+
+    // A decaying IR that starts after 100 ms: the reverb, once loaded, and never
+    // the input itself in the first blocks after loading.
+    juce::AudioBuffer<float> response (1, 48000);
+    response.clear();
+    for (int i = 4800; i < 48000; ++i)
+        response.setSample (0, i, (random.nextFloat() - 0.5f) * std::exp (-(float) i / 8000.0f));
+    ir.loadIRFromBuffer (juce::File(), std::move (response), 48000.0);
+
+    CHECK (peakOf (ir, 4) == 0.0f);    // under 25 ms: nothing can have come back yet
+    float peak = 0.0f;
+    for (int wait = 0; wait < 200 && peak < 0.001f; ++wait)
+    {
+        juce::Thread::sleep (10);
+        peak = peakOf (ir, 20);
+    }
+    CHECK (peak > 0.001f);
+
+    // The buffer size changes: everything is rebuilt, from the IR it kept
+    ir.prepare (48000.0, block, nodes);
+    CHECK (peakOf (ir, 4) == 0.0f);
+}
+
+static void testReverbEngineResetForgetsTheTail()
+{
+    using namespace spatcore::reverb;
+
+    constexpr int nodes = 2, block = 256;
+    ReverbEngine engine;
+    engine.prepareToPlay (48000.0, block, nodes);
+    engine.setAlgorithmType (ReverbEngine::FDN);
+    AlgorithmParameters parameters;
+    parameters.rt60 = 5.0f;
+    engine.setAlgorithmParameters (parameters);
+
+    std::vector<float> data ((size_t) block);
+    juce::Random random (2);
+    const auto run = [&] (int blocks, bool noise)
+    {
+        float peak = 0.0f;
+        for (int b = 0; b < blocks; ++b)
+        {
+            for (int n = 0; n < nodes; ++n)
+            {
+                for (auto& v : data)
+                    v = noise ? random.nextFloat() - 0.5f : 0.0f;
+                engine.pushNodeInput (n, data.data(), block);
+            }
+            juce::Thread::sleep (6);
+            for (int n = 0; n < nodes; ++n)
+            {
+                engine.pullNodeOutput (n, data.data(), block);
+                for (auto v : data)
+                    peak = juce::jmax (peak, std::abs (v));
+            }
+        }
+        return peak;
+    };
+
+    engine.startProcessing();
+    CHECK (run (100, true) > 0.01f);
+    engine.stopProcessing();
+    engine.reset();
+    engine.startProcessing();
+    CHECK (run (40, false) == 0.0f);      // was the old passage, at nearly its level
+    CHECK (run (100, true) > 0.01f);      // and it still works
+    engine.stopProcessing();
 }
 
 static void testReverbReturnProcessorMatrixStride()
@@ -16324,6 +16421,8 @@ int main()
         testAcousticTapAirAbsorptionShelf();
         testAcousticTapAccumulatesAndClamps();
         testAcousticTapFastPathMatchesGeneral();
+        testIrReverbIsSilentUntilItsIrIsLoaded();
+        testReverbEngineResetForgetsTheTail();
         testReverbReturnProcessorMatrixStride();
         testReverbReturnProcessorAccumulatesOntoDirect();
         testReverbReturnProcessorPerOutputDelay();
