@@ -418,6 +418,12 @@ private:
         spatcore::control::osc::OriginTagScope originScope {
             spatcore::control::osc::OriginTag::Hardware };
 
+        // A finger still down after its touch was ended for it (a show loaded, the
+        // zones handed out again): it moves nothing until it is lifted and put
+        // down again, or it would move whichever input has the zone now.
+        if (! isStart && zoneTouchState.find (zoneId) == zoneTouchState.end())
+            return;
+
         // Resolve zone → input channel for start/end callbacks
         auto it = zoneToInput.find (zoneId);
         int inputIdx = (it != zoneToInput.end()) ? it->second : -1;

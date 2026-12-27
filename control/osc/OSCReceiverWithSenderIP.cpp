@@ -69,6 +69,10 @@ bool OSCReceiverWithSenderIP::connect(int port)
 
     socket = std::make_unique<juce::DatagramSocket>();
 
+    // JUCE lets every socket share its port. Two programs that both do then have
+    // the same one, and the messages go to either, with no error to show for it.
+    socket->setEnablePortReuse (false);
+
     if (!socket->bindToPort(port))
     {
         DBG("OSCReceiverWithSenderIP: Failed to bind to port " << port);
