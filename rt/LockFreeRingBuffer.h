@@ -101,6 +101,14 @@ public:
         return getAvailableData(writePos, readPos);
     }
 
+    // Get space left for writing
+    int getAvailableSpace() const
+    {
+        int writePos = writePosition.load(std::memory_order_acquire);
+        int readPos = readPosition.load(std::memory_order_acquire);
+        return getAvailableSpace(writePos, readPos);
+    }
+
     void reset()
     {
         writePosition.store(0);

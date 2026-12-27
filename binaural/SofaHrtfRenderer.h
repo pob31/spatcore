@@ -88,6 +88,14 @@ public:
         fftWork.assign ((size_t) spectrumFloats, 0.0f);
         accumNew.assign ((size_t) spectrumFloats, 0.0f);
         accumOld.assign ((size_t) spectrumFloats, 0.0f);
+
+        // A set cooked for another block size has rows of another length: until
+        // one for this size is published, the structural model plays. Freed
+        // here, on the thread that prepares: the worker is stopped.
+        fadesPending = 0;
+        fadeGuard.reset();
+        if (activeSet != nullptr && activeSet->blockSize != blockSize)
+            activeSet.reset();
     }
 
     void reset()

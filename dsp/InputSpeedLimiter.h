@@ -46,6 +46,19 @@ public:
         states.resize (static_cast<size_t> (numInputs));
     }
 
+    /** The channels behind the inputs have changed places: input i continues what
+        input cameFrom[i] was doing, or starts afresh when that is -1. */
+    void rearrange (const std::vector<int>& cameFrom)
+    {
+        auto old = std::move (states);
+        states.clear();
+        states.resize (old.size());
+
+        for (size_t i = 0; i < states.size() && i < cameFrom.size(); ++i)
+            if (cameFrom[i] >= 0 && cameFrom[i] < static_cast<int> (old.size()))
+                states[i] = std::move (old[static_cast<size_t> (cameFrom[i])]);
+    }
+
     /** Get number of inputs */
     int getNumInputs() const { return static_cast<int> (states.size()); }
 

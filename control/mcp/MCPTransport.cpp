@@ -135,7 +135,16 @@ bool MCPTransport::start (int port, bool loopbackOnly)
 
     const juce::String localAddress = loopbackOnly ? juce::String ("127.0.0.1") : juce::String();
 
-    server->start (port, /*wsSuffix*/ "", localAddress, /*allowAddressReuse*/ false);
+    // On macOS and Linux a port stays taken for a minute after an app with a
+    // client connected has quit, unless the listener says it may be reused; two
+    // live listeners are still refused there. On Windows the option would let
+    // another program listen on the same port, and is not needed.
+   #if JUCE_WINDOWS
+    constexpr bool reuse = false;
+   #else
+    constexpr bool reuse = true;
+   #endif
+    server->start (port, /*wsSuffix*/ "", localAddress, /*allowAddressReuse*/ reuse);
 
     boundPort = port;
     loopbackOnlyMode = loopbackOnly;

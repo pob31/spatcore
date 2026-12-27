@@ -99,6 +99,9 @@ public:
 
         zeroBlock.assign ((size_t) blockSize, 0.0f);
         discardScratch.assign ((size_t) blockSize * 4, 0.0f);
+        fadeScratch.assign ((size_t) kSkipFadeSamples, 0.0f);
+        lateSamples = 0;
+        lastPopWasSilent = false;
 
         // Prime the cushion: D blocks of silence ahead of the consumer.
         for (int d = 0; d < depthBlocks; ++d)
@@ -140,6 +143,16 @@ public:
         if (! readyFlag.load (std::memory_order_acquire))
             return;
 
+        // All channels or none. The pump empties the last ring last, so room there
+        // is room everywhere. A block left out never comes back as output: that
+        // much less is late.
+        if (ringsIn.back()->getAvailableSpace() < numSamples)
+        {
+            lateSamples = juce::jmax (0, lateSamples - numSamples);
+            notify();
+            return;
+        }
+
         for (int ch = 0; ch < numIns; ++ch)
         {
             if (ch < numAvailable && ch < source.getNumChannels())
@@ -151,39 +164,61 @@ public:
     }
 
     /** Audio thread: pop one processed block (silence-fill + count on
-        underrun). Never blocks. */
+        underrun). Never blocks.
+
+        What an underrun replaced with silence still arrives, late. It is thrown
+        away as soon as there is more than this block needs, or every later
+        block would play that much too late. */
     bool popOutput (juce::AudioBuffer<float>& destination, int numAvailable, int startSample, int numSamples)
     {
         const int writable = juce::jmin (numAvailable, numOuts, destination.getNumChannels());
 
         if (! readyFlag.load (std::memory_order_acquire)
             || ringsOut.empty()
-            || ringsOut.front()->getAvailableData() < numSamples)
+            || ringsOut.back()->getAvailableData() < numSamples)   // the pump writes the last ring last
         {
             for (int ch = 0; ch < writable; ++ch)
                 destination.clear (ch, startSample, numSamples);
             if (readyFlag.load (std::memory_order_acquire))
+            {
                 underrunCount.fetch_add (1, std::memory_order_relaxed);
+                lateSamples += numSamples;
+                lastPopWasSilent = true;
+            }
             return false;
         }
 
+        const int skip = juce::jmin (lateSamples, ringsOut.back()->getAvailableData() - numSamples);
+        lateSamples -= skip;
+        // Out of the skipped audio into the audio on time, or out of silence.
+        const int fade = (skip > 0 || lastPopWasSilent) ? juce::jmin (kSkipFadeSamples, numSamples) : 0;
+
         for (int ch = 0; ch < numOuts; ++ch)
         {
-            if (ch < writable)
+            auto& ring = *ringsOut[(size_t) ch];
+
+            if (ch >= writable)
             {
-                ringsOut[(size_t) ch]->read (destination.getWritePointer (ch, startSample), numSamples);
+                discard (ring, skip + numSamples);
+                continue;
             }
-            else
+
+            const int kept = lastPopWasSilent ? 0 : juce::jmin (fade, skip);
+            if (kept > 0)
+                ring.read (fadeScratch.data(), kept);
+            discard (ring, skip - kept);
+
+            float* dest = destination.getWritePointer (ch, startSample);
+            ring.read (dest, numSamples);
+
+            for (int i = 0; i < fade; ++i)
             {
-                int remaining = numSamples;
-                while (remaining > 0)
-                {
-                    const int chunk = juce::jmin (remaining, (int) discardScratch.size());
-                    ringsOut[(size_t) ch]->read (discardScratch.data(), chunk);
-                    remaining -= chunk;
-                }
+                const float in = (float) (i + 1) / (float) (fade + 1);
+                dest[i] = dest[i] * in + (i < kept ? fadeScratch[(size_t) i] * (1.0f - in) : 0.0f);
             }
         }
+
+        lastPopWasSilent = false;
         return true;
     }
 
@@ -203,7 +238,13 @@ private:
     {
         while (! threadShouldExit())
         {
-            if (ringsIn.empty() || ringsIn.front()->getAvailableData() < blockSize)
+            // The last ring of each side: the other end goes through the channels
+            // in order, so what is true there is true of all of them. Testing the
+            // first one could start in the middle of a write, and leave the
+            // channels after it a block behind for good.
+            if (ringsIn.empty()
+                || ringsIn.back()->getAvailableData() < blockSize
+                || ringsOut.back()->getAvailableSpace() < blockSize)
             {
                 wait (50);
                 continue;
@@ -237,6 +278,16 @@ private:
         }
     }
 
+    void discard (LockFreeRingBuffer& ring, int numSamples)
+    {
+        while (numSamples > 0)
+        {
+            const int chunk = juce::jmin (numSamples, (int) discardScratch.size());
+            ring.read (discardScratch.data(), chunk);
+            numSamples -= chunk;
+        }
+    }
+
     void writeSilence (LockFreeRingBuffer& ring, int numSamples)
     {
         int remaining = numSamples;
@@ -253,7 +304,12 @@ private:
     juce::AudioBuffer<float> pumpIn, pumpOut;
     std::vector<const float*> pumpInPtrs;
     std::vector<float*> pumpOutPtrs;
-    std::vector<float> zeroBlock, discardScratch;
+    std::vector<float> zeroBlock, discardScratch, fadeScratch;
+
+    // Audio thread only.
+    static constexpr int kSkipFadeSamples = 64;
+    int lateSamples { 0 };             // output still to arrive for blocks already played as silence
+    bool lastPopWasSilent { false };
 
     int numIns { 0 }, numOuts { 0 }, blockSize { 0 }, depthBlocks { 4 };
     double sampleRate { 0.0 };

@@ -214,7 +214,8 @@ bool OSCIngestQueue::tryClassify (const char* data, int dataSize,
 void OSCIngestQueue::push (juce::MemoryBlock data,
                             juce::String senderIP,
                             int port,
-                            ConnectionMode transport)
+                            ConnectionMode transport,
+                            int senderPort)
 {
     juce::String coalesceKey;
     const bool coalesceable = tryClassify (
@@ -261,6 +262,7 @@ void OSCIngestQueue::push (juce::MemoryBlock data,
             item.data      = std::move (data);
             item.senderIP  = std::move (senderIP);
             item.port      = port;
+            item.senderPort = senderPort;
             item.transport = transport;
             item.key       = std::move (coalesceKey);
             coalesced.emplace (arrival, std::move (item));
@@ -279,6 +281,7 @@ void OSCIngestQueue::push (juce::MemoryBlock data,
             item.data      = std::move (data);
             item.senderIP  = std::move (senderIP);
             item.port      = port;
+            item.senderPort = senderPort;
             item.transport = transport;
             fifo.emplace_back (nextArrival++, std::move (item));
         }
@@ -351,6 +354,7 @@ void OSCIngestQueue::drainBatch()
 
         if (dispatch)
         {
+            const juce::ScopedValueSetter<int> from (dispatchingSenderPort, item.senderPort, 0);
             dispatch (item.data, item.senderIP, item.port, item.transport);
             dispatchedTotal.fetch_add (1, std::memory_order_relaxed);
         }

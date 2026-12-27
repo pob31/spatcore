@@ -73,6 +73,9 @@ public:
         reverbSRRatio = srRatio;
 
         readPositions.assign(inputBuffers.size(), 0);
+        consumed = 0;
+        for (auto* buf : inputBuffers)
+            consumed = juce::jmax(consumed, buf->getTotalWritten());
 
         // Temp buffer: one row per input channel for batch reading
         inputBlocks.setSize(numInputCh, blockSize);
@@ -207,6 +210,8 @@ private:
 
             int numSamples = processingBlockSize;
 
+            skipWhatWasOverwritten(numSamples, numRevsSnap);
+
             // Check all channels have enough data
             int minAvail = std::numeric_limits<int>::max();
             for (int ch = 0; ch < numInputs && ch < (int)inputBuffers.size(); ++ch)
@@ -214,6 +219,11 @@ private:
 
             if (minAvail < numSamples)
                 continue;
+
+            // One flag can stand for several blocks when this thread was held
+            // up. Left in the ring they would delay the reverb for good.
+            if (minAvail >= 2 * numSamples)
+                dataReady.store(true, std::memory_order_relaxed);
 
             // Duty telemetry: time the real batch work (input read + gated mix
             // + downsample + push). Early-outs above (no data / no engine) are
@@ -285,6 +295,7 @@ private:
             }
 
             sendMatrix.advance(numSamples);
+            consumed += static_cast<std::uint64_t>(numSamples);
 
             lastBatchUs.store(std::chrono::duration<float, std::micro>(
                                   std::chrono::steady_clock::now() - batchStart).count(),
@@ -293,8 +304,56 @@ private:
         }
     }
 
+    /** The rings keep a few blocks. Held up for longer, this thread would read
+        audio that is being overwritten, and the ring's positions cannot tell it
+        so (see SharedInputRingBuffer::getTotalWritten). Go to the newest block
+        instead, and feed the engine silence for what was lost: its output
+        cushion counts on one block in for every block out. */
+    void skipWhatWasOverwritten(int numSamples, int numNodes)
+    {
+        const auto* ring = inputBuffers.empty() ? nullptr : inputBuffers.back();   // the last one written
+        if (ring == nullptr || ring->getBufferSize() <= 2 * numSamples)
+            return;
+
+        const std::uint64_t written = ring->getTotalWritten();
+        if (written < consumed)   // the rings were reset
+        {
+            consumed = written;
+            return;
+        }
+
+        const std::uint64_t behind = written - consumed;
+        if (behind <= static_cast<std::uint64_t>(ring->getBufferSize() - numSamples))
+            return;
+
+        const int blocksLost = static_cast<int>(behind / static_cast<std::uint64_t>(numSamples)) - 1;
+        if (blocksLost <= 0)
+            return;
+
+        const std::uint64_t lost = static_cast<std::uint64_t>(blocksLost) * static_cast<std::uint64_t>(numSamples);
+        for (size_t ch = 0; ch < readPositions.size(); ++ch)
+        {
+            const auto size = static_cast<std::uint64_t>(inputBuffers[ch]->getBufferSize());
+            readPositions[ch] = static_cast<int>((static_cast<std::uint64_t>(readPositions[ch]) + lost) % size);
+        }
+        consumed += lost;
+
+        const int pushSamples = numSamples / reverbSRRatio;
+        const int silentBlocks = juce::jmin(blocksLost, 16);   // half the engine's ring
+        inputBlocks.clear();
+        downsampleBuffer.clear();
+        for (int b = 0; b < silentBlocks; ++b)
+        {
+            sendMatrix.writeInputs(inputBlocks, numSamples);
+            sendMatrix.advance(numSamples);
+            for (int revIdx = 0; revIdx < numNodes; ++revIdx)
+                reverbEngine->pushNodeInput(revIdx, downsampleBuffer.getReadPointer(revIdx), pushSamples);
+        }
+    }
+
     std::vector<SharedInputRingBuffer*> inputBuffers;
     std::vector<int> readPositions;
+    std::uint64_t consumed = 0;   // samples taken from each ring, against its getTotalWritten()
     ReverbEngine* reverbEngine = nullptr;
     AudioWorkgroupCoordinator* workgroupCoordinator = nullptr;
 

@@ -711,6 +711,11 @@ void PatchMatrixComponent::valueTreePropertyChanged(juce::ValueTree& tree,
     else if (property == config.ids.cols)
     {
         updateChannelCounts();
+
+        // The host writes the patch before the columns it needs: what is past
+        // the old width was left out when the patch was read.
+        if (!writingPatchData)
+            loadPatchesFromValueTree();
         updateScrollBars();
         repaint();
     }
@@ -1948,6 +1953,18 @@ void PatchMatrixComponent::handleCellActivation(juce::Point<int> cell)
     }
     else if (currentMode == Mode::Patching)
     {
+        // The rules of the mouse (startPatchOperation)
+        if (isChannelUsedByBinaural(hwChannel))
+        {
+            announceNow("Interface channel " + juce::String(hwChannel + 1) + " is used by the binaural output");
+            return;
+        }
+        if (!isHardwareChannelActive(hwChannel) && !isPatchActive(wfsChannel, hwChannel))
+        {
+            announceNow("The audio device has no channel " + juce::String(hwChannel + 1));
+            return;
+        }
+
         if (onBeforeUserPatchEdit)
             onBeforeUserPatchEdit();
 

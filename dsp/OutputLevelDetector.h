@@ -38,9 +38,9 @@ public:
 
         // RMS buffer: window = sampleRate / 5 (~200ms at 48kHz)
         rmsWindowSize = static_cast<int>(sampleRate / 5.0);
-        rmsBuffer.resize(rmsWindowSize, 0.0f);
+        rmsBuffer.assign(static_cast<size_t>(rmsWindowSize), 0.0f);   // not resize: the sum below starts from nothing
         rmsWritePos = 0;
-        rmsSumSquared = 0.0f;
+        rmsSumSquared = 0.0;
 
         // Reset atomic outputs
         peakDb.store(-200.0f, std::memory_order_relaxed);
@@ -79,7 +79,7 @@ public:
         rmsWritePos = (rmsWritePos + 1) % rmsWindowSize;
 
         // Calculate RMS level
-        float rmsLevel = std::sqrt(rmsSumSquared / static_cast<float>(rmsWindowSize));
+        float rmsLevel = std::sqrt(static_cast<float>(juce::jmax(0.0, rmsSumSquared) / rmsWindowSize));
 
         // Convert to dB
         float currentRmsDb = (rmsLevel > 1e-10f)
@@ -115,7 +115,7 @@ public:
     {
         peakEnvelope = 0.0f;
         std::fill(rmsBuffer.begin(), rmsBuffer.end(), 0.0f);
-        rmsSumSquared = 0.0f;
+        rmsSumSquared = 0.0;
         rmsWritePos = 0;
         peakDb.store(-200.0f, std::memory_order_relaxed);
         rmsDb.store(-200.0f, std::memory_order_relaxed);
@@ -132,7 +132,7 @@ private:
     std::vector<float> rmsBuffer;
     int rmsWindowSize = 9600;
     int rmsWritePos = 0;
-    float rmsSumSquared = 0.0f;
+    double rmsSumSquared = 0.0;   // double: a running sum in float drifts over an hour
 
     // Thread-safe outputs (written by audio thread, read by UI thread)
     std::atomic<float> peakDb{-200.0f};

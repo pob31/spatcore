@@ -285,7 +285,7 @@ public:
     /** Set the active section on the current page (for bidirectional sync). */
     void setActiveSection (int sectionIndex)
     {
-        gestures.breakRun();
+        exitComboMode();                    // the dial being browsed is another one now
 
         auto* page = getCurrentPage();
         if (page != nullptr && sectionIndex >= 0 && sectionIndex < page->numSections)
@@ -316,7 +316,7 @@ public:
     /** Force a full visual refresh of the current page. */
     void refreshCurrentPage()
     {
-        gestures.breakRun();                // the bindings are about to be rebuilt
+        exitComboMode();                    // the bindings are about to be rebuilt
         invalidateButtonCache();
 
         if (overridePageFactory)

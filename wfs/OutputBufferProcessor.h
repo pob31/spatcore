@@ -3,6 +3,7 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 #include "../rt/LockFreeRingBuffer.h"
 #include "../rt/SharedInputRingBuffer.h"
+#include "WorkerAlignment.h"
 #include "../dsp/OutputLevelDetector.h"
 #include "../dsp/WFSHighShelfFilter.h"
 #include "../dsp/WFSBiquadFilter.h"
@@ -110,8 +111,9 @@ public:
 
         // Setup output ring buffer + metering buffer
         const int ringSize = juce::jmax (maxBlockSize, processingBlockSize) * 4;
-        outputRingBuffer.setSize(ringSize);
-        meteringRingBuffer.setSize(ringSize);
+        outputRingBuffer.setSize(WorkerAlignment::outputRingSize(maxBlockSize));
+        // In time, not in blocks: the metering thread sleeps 10 ms at a go.
+        meteringRingBuffer.setSize(juce::jmax(ringSize, (int)(sampleRate * 0.05)));
 
         // Initialize HF filters
         for (auto& filter : hfFilters)
@@ -161,6 +163,27 @@ public:
             sharedInputBuffers.push_back(buf.get());
 
         inputReadPositions.assign(sharedInputBuffers.size(), 0);
+        inputTaken = sharedInputBuffers.empty() ? 0 : sharedInputBuffers.back()->getTotalWritten();
+        rendered = 0;
+        inputGap.store(0, std::memory_order_relaxed);
+    }
+
+    /** Silence ahead of the first block, for a caller that reads in real time
+        (see WorkerAlignment). After prepare(), before the thread starts. */
+    void primeOutputs(int numSamples)
+    {
+        const std::vector<float> silence((size_t)numSamples, 0.0f);
+        outputRingBuffer.write(silence.data(), numSamples);
+    }
+
+    /** Samples ready for pullOutput(). */
+    int getOutputAvailable() const { return outputRingBuffer.getAvailableData(); }
+
+    /** Input overwritten before this worker came to it. */
+    WorkerAlignment::Gap getInputGap() const
+    {
+        const std::uint64_t packed = inputGap.load(std::memory_order_acquire);
+        return { (std::uint32_t)(packed >> 32), (std::uint32_t)packed };
     }
 
     /** The number of samples the worker processes at a time, whatever the
@@ -280,6 +303,30 @@ private:
         return available;
     }
 
+    /** Held up for longer than the input rings last: their positions have been
+        lapped and cannot say so (see SharedInputRingBuffer::getTotalWritten).
+        Go on with the newest block, and say how much is missing. */
+    void skipOverwrittenInput()
+    {
+        const auto* ring = sharedInputBuffers.empty() ? nullptr : sharedInputBuffers.back();   // the last one written
+        if (ring == nullptr)
+            return;
+
+        const std::uint64_t written = ring->getTotalWritten();
+        const std::uint64_t behind = written >= inputTaken ? written - inputTaken : 0;
+        if (behind <= (std::uint64_t)(ring->getBufferSize() - processingBlockSize))
+            return;
+
+        const std::uint64_t lost = (behind / processingBlockSize - 1) * processingBlockSize;
+        for (size_t ch = 0; ch < inputReadPositions.size(); ++ch)
+            inputReadPositions[ch] = (int)(((std::uint64_t)inputReadPositions[ch] + lost)
+                                           % (std::uint64_t)sharedInputBuffers[ch]->getBufferSize());
+        inputTaken += lost;
+        inputGap.store(((std::uint64_t)rendered << 32)
+                           | (std::uint32_t)((std::uint32_t)inputGap.load(std::memory_order_relaxed) + (std::uint32_t)lost),
+                       std::memory_order_release);
+    }
+
     void run() override
     {
         std::vector<juce::AudioBuffer<float>> inputBlocks;
@@ -312,6 +359,8 @@ private:
             if (workgroupCoordinator != nullptr)
                 workgroupCoordinator->joinIfChanged(wgToken, wgSeenGeneration);
 
+            skipOverwrittenInput();
+
             // Wait for input data from all channels
             if (inputAvailable() < processingBlockSize)
             {
@@ -329,6 +378,8 @@ private:
                     processingBlockSize);
                 samplesRead = juce::jmin(samplesRead, read);
             }
+            inputTaken += (std::uint64_t)samplesRead;
+            rendered += (std::uint32_t)samplesRead;
 
             if (samplesRead == 0)
                 continue;
@@ -600,6 +651,9 @@ private:
     // Lock-free communication
     std::vector<SharedInputRingBuffer*> sharedInputBuffers;  // Pointers to algorithm-owned shared buffers
     std::vector<int> inputReadPositions;                      // Per-consumer read positions
+    std::uint64_t inputTaken = 0;                             // samples read, against the rings' getTotalWritten()
+    std::uint32_t rendered = 0;                               // samples given to the output ring
+    std::atomic<std::uint64_t> inputGap {0};                  // a WorkerAlignment::Gap: at in the upper half, lost below
     LockFreeRingBuffer outputRingBuffer;
     std::atomic<bool> processingEnabled {false};
 
