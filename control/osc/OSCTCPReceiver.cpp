@@ -277,6 +277,7 @@ bool OSCTCPReceiver::ClientHandler::readExactly(void* buffer, int numBytes)
 {
     char* dest = static_cast<char*>(buffer);
     int remaining = numBytes;
+    int emptyWaits = 0;
 
     while (remaining > 0 && !shouldStop.load())
     {
@@ -297,14 +298,20 @@ bool OSCTCPReceiver::ClientHandler::readExactly(void* buffer, int numBytes)
             // readable, so going round again here spun this thread at 100%
             // CPU for as long as the app ran, and the handler never went
             // inactive: after 16 such peers every new client was refused.
-            if (socket->waitUntilReady(true, 100) <= 0)
+            // One lost packet is sent again after 200 ms or more: allow the rest
+            // of a message five seconds.
+            const int ready = socket->waitUntilReady(true, 100);
+            if (ready < 0 || (ready == 0 && ++emptyWaits >= 50))
                 return false;
+            if (ready == 0)
+                continue;
 
             bytesRead = socket->read(dest, remaining, false);
             if (bytesRead <= 0)
                 return false;
         }
 
+        emptyWaits = 0;
         dest += bytesRead;
         remaining -= bytesRead;
     }

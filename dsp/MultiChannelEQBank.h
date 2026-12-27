@@ -2,6 +2,7 @@
 
 #include <algorithm>   // std::max in prepare()
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -79,6 +80,9 @@ public:
 
         filters.resize (static_cast<size_t> (n));
         channelEnabled.assign (static_cast<size_t> (n), static_cast<std::uint8_t> (0));
+        pushed.assign (static_cast<size_t> (n), {});
+        waiting.assign (static_cast<size_t> (n), static_cast<std::uint8_t> (0));
+        numWaiting.store (0, std::memory_order_relaxed);
 
         for (auto& bandArray : filters)
             for (auto& f : bandArray)
@@ -124,7 +128,12 @@ public:
 
     /** Pushes one band's parameters. The shape is forced to 0 (OFF) whenever the
         channel is currently disabled, so callers MUST call setChannelEnabled()
-        for the channel first. No-op when `channel` or `band` is out of range. */
+        for the channel first. No-op when `channel` or `band` is out of range.
+
+        One thread pushes, and it may be another than the one that processes:
+        the filter itself is changed by processChannel, between two blocks.
+        Written straight into it, its five coefficients were read half old and
+        half new, which for a moment is a filter nobody designed. */
     void pushBandParameters (int channel, int band, int shape, float freqHz,
                              float gainDb, float q, float slope) noexcept
     {
@@ -135,8 +144,20 @@ public:
         const int effectiveShape = channelEnabled[static_cast<size_t> (channel)] != 0
                                        ? shape : 0;
 
-        filters[static_cast<size_t> (channel)][static_cast<size_t> (band)]
-            .setParameters (effectiveShape, freqHz, gainDb, q, slope);
+        const Band next { true, effectiveShape, freqHz, gainDb, q, slope };
+        auto& held = pushed[static_cast<size_t> (channel)][static_cast<size_t> (band)];
+        if (held == next)
+            return;
+
+        while (lock.test_and_set (std::memory_order_acquire)) {}   // held for a few copies, never across a block
+        held = next;
+        auto& channelWaits = waiting[static_cast<size_t> (channel)];
+        if (channelWaits == 0)
+        {
+            channelWaits = 1;
+            numWaiting.fetch_add (1, std::memory_order_release);
+        }
+        lock.clear (std::memory_order_release);
     }
 
     //==========================================================================
@@ -152,6 +173,8 @@ public:
             return;
 
         auto& bandArray = filters[static_cast<size_t> (channel)];
+        if (numWaiting.load (std::memory_order_acquire) > 0)
+            takePushed (static_cast<size_t> (channel), bandArray);
 
         for (int b = 0; b < NumBands; ++b)
             bandArray[static_cast<size_t> (b)].processBlock (samples, numSamples);
@@ -159,6 +182,41 @@ public:
 
 private:
     //==========================================================================
+    struct Band
+    {
+        bool  set    = false;
+        int   shape  = 0;
+        float freqHz = 0.0f, gainDb = 0.0f, q = 0.0f, slope = 0.0f;
+
+        bool operator== (const Band& o) const noexcept
+        {
+            return set == o.set && shape == o.shape && freqHz == o.freqHz && gainDb == o.gainDb && q == o.q && slope == o.slope;
+        }
+    };
+
+    /** Never waits: with a push in progress the filters stay as they are for
+        this block, and change at the next. */
+    void takePushed (size_t channel, std::array<OutputEQBiquadFilter, NumBands>& bandArray) noexcept
+    {
+        if (lock.test_and_set (std::memory_order_acquire))
+            return;
+
+        const bool waits = waiting[channel] != 0;
+        std::array<Band, NumBands> bands;
+        if (waits)
+        {
+            bands = pushed[channel];
+            waiting[channel] = 0;
+            numWaiting.fetch_sub (1, std::memory_order_relaxed);
+        }
+        lock.clear (std::memory_order_release);
+
+        if (waits)
+            for (int b = 0; b < NumBands; ++b)
+                if (const auto& band = bands[static_cast<size_t> (b)]; band.set)
+                    bandArray[static_cast<size_t> (b)].setParameters (band.shape, band.freqHz, band.gainDb, band.q, band.slope);
+    }
+
     bool isValidChannel (int channel) const noexcept
     {
         return channel >= 0 && channel < static_cast<int> (filters.size());
@@ -169,6 +227,11 @@ private:
 
     std::vector<std::array<OutputEQBiquadFilter, NumBands>> filters;
     std::vector<std::uint8_t> channelEnabled;  // uint8_t avoids vector<bool> proxy
+
+    std::vector<std::array<Band, NumBands>> pushed;   // what each band was last given
+    std::vector<std::uint8_t> waiting;                // channels whose filters do not have it yet
+    std::atomic<int> numWaiting { 0 };
+    std::atomic_flag lock = ATOMIC_FLAG_INIT;         // over pushed and waiting
 };
 
 } // namespace spatcore::dsp

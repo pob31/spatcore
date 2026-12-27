@@ -47,11 +47,13 @@ $built = $false
 $cuda = $env:CUDA_PATH
 if ($cuda -and (Test-Path (Join-Path $cuda "include\cuda.h")) -and (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     Write-Host "Building wfs_cuda.dll ..."
+    Remove-Item "$OutDir\wfs_cuda.dll" -ErrorAction SilentlyContinue   # an old one must not pass for this build's
     & cl.exe /nologo /LD /MD /std:c++17 /EHsc /O2 /DWFS_GPU_NATIVE=1 `
         /I"$Src" /I"$cuda\include" `
         @cudaSrc $plugin `
         /Fe:"$OutDir\wfs_cuda.dll" `
         /link /LIBPATH:"$cuda\lib\x64" cudart.lib nvrtc.lib cuda.lib
+    if ($LASTEXITCODE -ne 0) { throw "wfs_cuda.dll: cl.exe failed ($LASTEXITCODE)" }
     Write-Host "  -> $OutDir\wfs_cuda.dll"
 
     # Stage the CUDA runtime DLLs wfs_cuda.dll links (CUDA Runtime + NVRTC) next
@@ -102,6 +104,7 @@ if ($env:HIP_PATH -and (Test-Path (Join-Path $env:HIP_PATH "bin\clang++.exe"))) 
 
 if ($hipRoot) {
     Write-Host "Building wfs_hip.dll (HIP SDK: $hipRoot) ..."
+    Remove-Item "$OutDir\wfs_hip.dll" -ErrorAction SilentlyContinue
     $hipClang = Join-Path $hipRoot "bin\clang++.exe"
     & $hipClang -shared -std=c++17 -O2 -fms-runtime-lib=dll -x c++ `
         -D__HIP_PLATFORM_AMD__=1 -DWFS_GPU_NATIVE=1 -DWFS_GPU_HIP=1 `
@@ -111,6 +114,7 @@ if ($hipRoot) {
         -fuse-ld=lld --ld-path="$hipRoot\bin\lld-link.exe" `
         -L"$hipRoot\lib" -lamdhip64 -lhiprtc `
         -o "$OutDir\wfs_hip.dll"
+    if ($LASTEXITCODE -ne 0) { throw "wfs_hip.dll: clang++ failed ($LASTEXITCODE)" }
     Write-Host "  -> $OutDir\wfs_hip.dll"
 
     # NOTE: unlike the CUDA runtime above, the HIP runtime is deliberately NOT

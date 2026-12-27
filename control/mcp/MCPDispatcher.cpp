@@ -79,6 +79,11 @@ juce::String MCPDispatcher::handleRequest (const juce::String& body,
 
     if      (method == "initialize")                response = handleInitialize (id, params);
     else if (method == "notifications/initialized") response = handleInitialized();
+    else if (method == "ping")                      response = makeJsonRpcResult (id, juce::var (new juce::DynamicObject()));
+    else if (method.startsWith ("notifications/") || ! obj->hasProperty ("id"))
+    {
+        // A notification is not answered, known or not (JSON-RPC 2.0, 4.1)
+    }
     else if (method == "tools/list")                response = handleToolsList (id);
     else if (method == "tools/call")                response = handleToolsCall (id, params);
     else if (method == "resources/list")            response = handleResourcesList (id);
