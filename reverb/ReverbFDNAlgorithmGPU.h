@@ -49,13 +49,16 @@ public:
     }
 
     //==========================================================================
+    void setDeviceBlockSize (int numSamples) override { deviceBlockSize = numSamples; }
+
     void prepare (double newSampleRate, int maxBlockSize, int newNumNodes) override
     {
         // The engine factory pre-prepares to test GPU readiness, then the
         // generic install path calls prepare() again — skip the expensive
         // re-arm when the geometry is unchanged.
         if (ready && newSampleRate == sampleRate
-            && maxBlockSize == blockSize && newNumNodes == numNodes)
+            && maxBlockSize == blockSize && newNumNodes == numNodes
+            && pipeline.getDepthBlocks() == depthFor (newSampleRate, maxBlockSize))   // the device's block alone may have changed
             return;
 
         ready = false;
@@ -81,14 +84,8 @@ public:
         }
 
         // Whole-block cushion covering ~20 ms at the current block size.
-        const double blockMs = sampleRate > 0.0 ? 1000.0 * blockSize / sampleRate : 0.0;
-        const int depth = blockMs > 0.0
-            ? juce::jlimit (1, (int) decltype (pipeline)::kMaxDepthBlocks,
-                            (int) std::ceil (kCushionMs / blockMs))
-            : 4;
-
         if (! pipeline.prepare (backend.get(), numNodes, numNodes,
-                                blockSize, sampleRate, depth))
+                                blockSize, sampleRate, depthFor (sampleRate, blockSize)))
         {
             lastError = pipeline.getLastError().toStdString();
             DBG ("GPU FDN reverb: pipeline init failed: " + lastError);
@@ -103,7 +100,7 @@ public:
         juce::Logger::writeToLog ("GPU FDN reverb active: " + juce::String (numNodes)
                                   + " nodes on " + getDeviceName()
                                   + " (pipeline +" + juce::String (pipeline.getLatencyMs(), 1)
-                                  + " ms wet, depth " + juce::String (depth) + ")");
+                                  + " ms wet, depth " + juce::String (pipeline.getDepthBlocks()) + ")");
     }
 
     void reset() override
@@ -163,6 +160,8 @@ public:
 #endif
 
 private:
+    int depthFor (double rate, int block) const { return decltype (pipeline)::depthFor (kCushionMs, rate, block, deviceBlockSize); }
+
     void pushParameters()
     {
         if (backend)
@@ -173,6 +172,7 @@ private:
 
     std::unique_ptr<IFdnBackend> backend;
     GpuAsyncPipelineT<IGpuBackend> pipeline;
+    int deviceBlockSize { 0 };
 
     double sampleRate { 0.0 };
     int blockSize { 0 };

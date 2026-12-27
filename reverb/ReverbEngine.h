@@ -21,6 +21,7 @@
 #include <chrono>   // always-on duty telemetry (M0); also used by REVERB_DIAGNOSTICS
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <thread>
 #include <vector>
 
@@ -97,6 +98,7 @@ public:
             nodeOutputBuffers.back()->setSize (ringSize);
         }
 
+        nodeTiming = std::vector<NodeTiming> (static_cast<size_t> (juce::jmax (0, numNodes)));
         writeOutputCushion();
 
         // Working buffers for internal processing
@@ -120,6 +122,7 @@ public:
         // Prepare the active algorithm if one exists
         if (algorithm)
         {
+            algorithm->setDeviceBlockSize (currentBlockSize);
             algorithm->prepare (sampleRate, internalBlockSize, numNodes);
             algorithm->setParallelFor (&parallelPool);
         }
@@ -192,33 +195,79 @@ public:
     void pushNodeInput (int nodeIndex, const float* data, int numSamples)
     {
         if (nodeIndex >= 0 && nodeIndex < (int) nodeInputBuffers.size())
-            nodeInputBuffers[nodeIndex]->write (data, numSamples);
+        {
+            const int refused = numSamples - nodeInputBuffers[nodeIndex]->write (data, numSamples);
+            if (refused > 0)
+                noteLostInput (nodeIndex, refused);
+        }
         notify();  // Wake reverb worker thread immediately (immune to timer coalescing)
+    }
+
+    /** Input that will never be pushed: that much less output is still to come.
+        From the thread that pushes. */
+    void noteLostInput (int nodeIndex, int numSamples)
+    {
+        if (nodeIndex >= 0 && nodeIndex < (int) nodeTiming.size())
+            nodeTiming[static_cast<size_t> (nodeIndex)].lostInput.fetch_add (numSamples, std::memory_order_relaxed);
     }
 
     /**
         Pull wet output for a reverb node. Called from the audio callback.
         Zero-pads if not enough data is available (prevents glitches on underrun).
+
+        What an underrun replaced with silence still arrives, late, once whoever
+        was held up has made up for it. It is skipped as soon as there is more
+        than the cushion holds, or the reverb would stay that much later until
+        the next start.
         @param nodeIndex    Reverb node index (0-based)
         @param dest         Destination buffer
         @param numSamples   Number of samples
     */
     void pullNodeOutput (int nodeIndex, float* dest, int numSamples)
     {
-        if (nodeIndex >= 0 && nodeIndex < (int) nodeOutputBuffers.size())
-        {
-            int samplesRead = nodeOutputBuffers[nodeIndex]->read (dest, numSamples);
-
-            // Zero-pad if not enough data (underrun)
-            if (samplesRead < numSamples)
-            {
-                juce::FloatVectorOperations::clear (dest + samplesRead, numSamples - samplesRead);
-                dropoutCount.fetch_add (1, std::memory_order_relaxed);
-            }
-        }
-        else
+        if (nodeIndex < 0 || nodeIndex >= (int) nodeOutputBuffers.size())
         {
             juce::FloatVectorOperations::clear (dest, numSamples);
+            return;
+        }
+
+        auto& ring = *nodeOutputBuffers[static_cast<size_t> (nodeIndex)];
+        auto& timing = nodeTiming[static_cast<size_t> (nodeIndex)];
+        timing.late = juce::jmax (0, timing.late - timing.lostInput.exchange (0, std::memory_order_relaxed));
+
+        // Never into the cushion: were `late` ever counted too high, every pull
+        // after this one would come up short.
+        const int ready = ring.getAvailableData();
+        const int surplus = ready + nodeInputBuffers[static_cast<size_t> (nodeIndex)]->getAvailableData() - cushionLength;
+        const int skip = juce::jmax (0, juce::jmin (timing.late, ready - numSamples, surplus));
+        timing.late -= skip;
+
+        // Out of the skipped audio into the audio on time, or out of silence
+        float skipped[kSkipFadeSamples];
+        const int fade = (skip > 0 || timing.wasSilent) ? juce::jmin (kSkipFadeSamples, numSamples) : 0;
+        const int kept = timing.wasSilent ? 0 : juce::jmin (fade, skip);
+        if (kept > 0)
+            ring.read (skipped, kept);
+        for (int left = skip - kept; left > 0;)
+        {
+            float scratch[256];
+            left -= ring.read (scratch, juce::jmin (256, left));
+        }
+
+        const int samplesRead = ring.read (dest, numSamples);
+        for (int i = 0; i < juce::jmin (fade, samplesRead); ++i)
+        {
+            const float in = static_cast<float> (i + 1) / static_cast<float> (fade + 1);
+            dest[i] = dest[i] * in + (i < kept ? skipped[i] * (1.0f - in) : 0.0f);
+        }
+
+        timing.wasSilent = samplesRead < numSamples;
+        if (timing.wasSilent)
+        {
+            juce::FloatVectorOperations::clear (dest + samplesRead, numSamples - samplesRead);
+            // The feed says later how much of it was lost: only against overflow, after hours
+            timing.late = juce::jmin (timing.late + numSamples - samplesRead, 1 << 30);
+            dropoutCount.fetch_add (1, std::memory_order_relaxed);
         }
     }
 
@@ -253,6 +302,7 @@ public:
 
         if (algorithm && sampleRate > 0)
         {
+            algorithm->setDeviceBlockSize (currentBlockSize);
             algorithm->prepare (sampleRate, internalBlockSize, numReverbNodes);
             algorithm->setParallelFor (&parallelPool);
             attachIRDiagnostics();
@@ -1072,7 +1122,10 @@ private:
             auto gpu = std::make_unique<ReverbIRAlgorithmGPU>();
             gpu->setDeviceId (deviceId);
             if (sampleRate > 0)
+            {
+                gpu->setDeviceBlockSize (currentBlockSize);
                 gpu->prepare (sampleRate, internalBlockSize, numReverbNodes);
+            }
 
             if (gpu->isReady())
             {
@@ -1113,7 +1166,10 @@ private:
             gpu->setDeviceId (deviceId);
             gpu->setParameters (currentParams);   // first: prepare() sizes the delay lines
             if (sampleRate > 0)
+            {
+                gpu->setDeviceBlockSize (currentBlockSize);
                 gpu->prepare (sampleRate, internalBlockSize, numReverbNodes);
+            }
 
             if (gpu->isReady())
             {
@@ -1154,7 +1210,10 @@ private:
             auto gpu = std::make_unique<ReverbSDNAlgorithmGPU>();
             gpu->setDeviceId (deviceId);
             if (sampleRate > 0)
+            {
+                gpu->setDeviceBlockSize (currentBlockSize);
                 gpu->prepare (sampleRate, internalBlockSize, numReverbNodes);
+            }
 
             if (gpu->isReady())
             {
@@ -1183,9 +1242,20 @@ private:
         division from flooring to 0 at large blocks. */
     void writeOutputCushion()
     {
+        for (auto& timing : nodeTiming)      // in place: the feed thread may be pushing
+        {
+            timing.lostInput.store (0, std::memory_order_relaxed);
+            timing.late = 0;
+            timing.wasSilent = false;
+        }
         std::vector<float> silence (static_cast<size_t> (internalBlockSize), 0.0f);
         const int cushionSamples = juce::jmax (internalBlockSize, static_cast<int> (sampleRate * 0.016));
-        const int prefillBlocks = juce::jmax (1, cushionSamples / internalBlockSize);
+        // What a pull can find missing with the engine on time: the device block
+        // itself, and the part of an internal block that waits for more input
+        const int onePull = currentBlockSize + internalBlockSize - std::gcd (currentBlockSize, internalBlockSize);
+        const int prefillBlocks = juce::jmax (1, cushionSamples / internalBlockSize,
+                                              (onePull + internalBlockSize - 1) / internalBlockSize);
+        cushionLength = prefillBlocks * internalBlockSize;
         for (auto& buf : nodeOutputBuffers)
             for (int b = 0; b < prefillBlocks; ++b)
                 buf->write (silence.data(), internalBlockSize);
@@ -1214,6 +1284,7 @@ private:
                 newAlgo->setParameters (currentParams);
             installedFdnSize = currentParams.fdnSize;
 
+            newAlgo->setDeviceBlockSize (currentBlockSize);
             newAlgo->prepare (sampleRate, internalBlockSize, numReverbNodes);
             newAlgo->setParallelFor (&parallelPool);
             newAlgo->setParameters (currentParams);
@@ -1278,6 +1349,17 @@ private:
     // Per-node ring buffers for audio thread <-> engine thread
     std::vector<std::unique_ptr<LockFreeRingBuffer>> nodeInputBuffers;
     std::vector<std::unique_ptr<LockFreeRingBuffer>> nodeOutputBuffers;
+
+    // What each node's output owes: see pullNodeOutput().
+    struct NodeTiming
+    {
+        std::atomic<int> lostInput { 0 };   // reported by the thread that pushes, taken by the audio thread
+        int late = 0;                       // audio thread: played as silence, and still to arrive
+        bool wasSilent = false;             // audio thread: the last pull ended in silence
+    };
+    std::vector<NodeTiming> nodeTiming;
+    static constexpr int kSkipFadeSamples = 64;
+    int cushionLength = 0;
 
     // Working buffers (numNodes channels x internalBlockSize samples)
     juce::AudioBuffer<float> nodeInputBlock;

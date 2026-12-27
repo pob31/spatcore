@@ -68,6 +68,7 @@ public:
         frDiffusionState.resize(static_cast<size_t>(numInputs));
         frJitterKey.resize(static_cast<size_t>(numInputs), 0u);
         frJitterCoeffs.resize(static_cast<size_t>(numInputs));
+        inputCache.resize(static_cast<size_t>(numInputs));
         frLastLevel.resize(static_cast<size_t>(numInputs), 0.0f);
 
         // Allocate FR filter enable flags and diffusion amounts (per input)
@@ -464,7 +465,7 @@ private:
             // Direct delay (clamped to buffer length)
             float directDelayMs = sharedDelayTimes[routingIndex];
             float directDelay = directDelayMs * msToSamples;
-            if (directDelay >= maxDelay) directDelay = maxDelay;
+            directDelay = juce::jlimit (kMinDelaySamples, maxDelay, directDelay);
 
             // FR delay target WITHOUT jitter - the diffusion grain is applied
             // per-sample AFTER the box smoother (in the FR write branch), so
@@ -490,20 +491,13 @@ private:
 
         // Pre-cache per-input filter state and gains outside the sample loop
         // to avoid repeated atomic loads and filter coefficient updates per sample
-        struct PerInputCache {
-            float directLevel = 0.0f;
-            float frLevel = 0.0f;
-            bool frLowCutActive = false;
-            bool frHighShelfActive = false;
-        };
-        std::vector<PerInputCache> inputCache(static_cast<size_t>(numInputChannels));
-
         for (int inChannel = 0; inChannel < numInputChannels; ++inChannel)
         {
             int routingIndex = inChannel * numOutputChannels + outputChannelIndex;
             size_t inIdx = static_cast<size_t>(inChannel);
             auto& ic = inputCache[inIdx];
 
+            ic = {};
             ic.directLevel = sharedLevels[routingIndex];
             ic.frLevel = (sharedFRLevels != nullptr) ? sharedFRLevels[routingIndex] : 0.0f;
 
@@ -563,7 +557,7 @@ private:
 
                     // Smoothed delay + teleport gain envelope
                     auto smoothed = smootherDirect[inIdx].smoothedAt (currentSample);
-                    float directDelaySamples = smoothed.delay;
+                    float directDelaySamples = juce::jmax (kMinDelaySamples, smoothed.delay);
 
                     // Calculate write position with delay offset
                     float exactWritePos = (float)writePosition + directDelaySamples;
@@ -607,8 +601,8 @@ private:
                         frDiffusionState[inIdx], frJitterKey[inIdx], frJitterCoeffs[inIdx]);
 
                     float frDelaySamples = smoothedFr.delay + jitterSamples;
-                    if (frDelaySamples < 0.0f)
-                        frDelaySamples = 0.0f;
+                    if (frDelaySamples < kMinDelaySamples)
+                        frDelaySamples = kMinDelaySamples;
                     if (frDelaySamples > (float)(delayBufferLength - 2))
                         frDelaySamples = (float)(delayBufferLength - 2);
 
@@ -642,6 +636,22 @@ private:
     int numInputChannels;
     int numOutputChannels;
     double currentSampleRate = 44100.0;
+
+    /** The delay line is written ahead of where it is read, and the cell being
+        read is read first: with less than one sample of delay the input landed
+        in it too late, and came out a lap of the line later, one second. The GPU
+        version has the same limit. */
+    static constexpr float kMinDelaySamples = 1.0f;
+
+    // Per input, once per block: what the sample loop needs of it
+    struct PerInputCache
+    {
+        float directLevel = 0.0f;
+        float frLevel = 0.0f;
+        bool frLowCutActive = false;
+        bool frHighShelfActive = false;
+    };
+    std::vector<PerInputCache> inputCache;
 
     // Delay line for this output
     juce::AudioBuffer<float> delayBuffer;
