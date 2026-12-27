@@ -225,6 +225,20 @@
 #include "spatcore/control/osc/OSCReceiverWithSenderIP.h"
 #include "spatcore/wfs/RenderSourceMap.h"
 #include "spatcore/rt/SharedInputRingBuffer.h"
+#include "spatcore/wfs/WorkerAlignment.h"
+#include "spatcore/reverb/ReverbFeedThread.h"
+#include "spatcore/dsp/LiveSourceLevelDetector.h"
+#include "spatcore/dsp/OutputLevelDetector.h"
+// The host side of the GPU paths: no device, so built here on every platform.
+#ifndef WFS_GPU_NATIVE
+ #define WFS_GPU_NATIVE 1
+ #include "spatcore/gpu/GpuAsyncPipeline.h"
+ #include "spatcore/gpu/IrConvHostState.h"
+ #undef WFS_GPU_NATIVE
+#else
+ #include "spatcore/gpu/GpuAsyncPipeline.h"
+ #include "spatcore/gpu/IrConvHostState.h"
+#endif
 #include "spatcore/dsp/StereoDecomposer.h"
 #include "spatcore/controllers/touch/hid/HidContactTracker.h"
 #include "spatcore/controllers/touch/TouchCalibration.h"
@@ -491,6 +505,110 @@ static void testRenderersPlayAtSmallBlocks()
     {
         CHECK (playsAtBlockSize<spatcore::wfs::OutputBufferAlgorithm> (block));
         CHECK (playsAtBlockSize<spatcore::wfs::InputBufferAlgorithm> (block));
+    }
+}
+
+/** Workers that are late now and then: what is heard is on time or silent,
+    never late (audits 2026-09-28 to 2026-12-26: "a late worker leaves a speaker
+    behind"). The workers are simulated: each copies what it was given into its
+    ring when its turn comes, and loses input when it is far behind. */
+static void testLateWorkersComeBackInStep()
+{
+    using spatcore::wfs::WorkerAlignment;
+
+    for (const int block : { 16, 48, 64, 100, 256, 480 })
+    {
+        constexpr int workers = 6;
+        const int inputRing = juce::jmax (block, 64) * 4 - 1;
+        juce::Random random (block);
+
+        std::vector<std::unique_ptr<spatcore::rt::LockFreeRingBuffer>> out;
+        std::vector<std::vector<float>> waiting ((size_t) workers);
+        const std::vector<float> silence ((size_t) WorkerAlignment::headStart (block), -1.0f);
+        for (int w = 0; w < workers; ++w)
+        {
+            out.push_back (std::make_unique<spatcore::rt::LockFreeRingBuffer>());
+            out.back()->setSize (WorkerAlignment::outputRingSize (block));
+            out.back()->write (silence.data(), (int) silence.size());
+        }
+
+        WorkerAlignment alignment;
+        alignment.prepare (workers, block);
+        const auto ready = [&] (int w) { return out[(size_t) w]->getAvailableData(); };
+
+        std::vector<int> heldFor ((size_t) workers, 0);
+        std::vector<std::uint32_t> given ((size_t) workers, 0);
+        std::vector<WorkerAlignment::Gap> gaps ((size_t) workers);
+        std::vector<float> data ((size_t) block * 8);
+        int now = 0, lag = -1, waits = 0, silentBlocks = 0, played = 0, wrong = 0;
+
+        for (int b = 0; b < 4000; ++b)
+        {
+            for (int w = 0; w < workers; ++w)
+            {
+                auto& queue = waiting[(size_t) w];
+                const int taken = juce::jmin (block, inputRing - (int) queue.size());
+                for (int i = 0; i < taken; ++i)
+                    queue.push_back ((float) (now + i));
+                given[(size_t) w] += (std::uint32_t) taken;
+                if (taken < block)
+                    gaps[(size_t) w] = { given[(size_t) w], gaps[(size_t) w].lost + (std::uint32_t) (block - taken) };
+            }
+            now += block;
+
+            if (alignment.begin (workers, block, ready))
+            {
+                for (int w = 0; w < workers; ++w)
+                {
+                    const auto read = alignment.read (w, ready (w), block, gaps[(size_t) w]);
+                    out[(size_t) w]->read (data.data(), read.skip);
+                    if (! read.play)
+                    {
+                        ++silentBlocks;
+                        continue;
+                    }
+                    out[(size_t) w]->read (data.data(), block);
+                    ++played;
+                    for (int i = 0; i < block; ++i)
+                    {
+                        if (data[(size_t) i] < 0.0f)
+                            continue;     // the head start
+                        const int thisLag = now + i - (int) data[(size_t) i];
+                        if (lag < 0)
+                            lag = thisLag;
+                        if (thisLag != lag)
+                            ++wrong;
+                    }
+                }
+            }
+
+            else
+            {
+                ++waits;
+                lag = -1;                           // everybody a block later, from here on
+            }
+
+            for (int w = 0; w < workers; ++w)       // the workers' turn, after the callback
+            {
+                auto& held = heldFor[(size_t) w];
+                if (held > 0)
+                    --held;
+                else if (random.nextInt (b < 100 ? 10 : 200) == 0)
+                    held = random.nextInt (b < 100 ? 2 : 8);
+
+                auto& queue = waiting[(size_t) w];
+                const int done = held > 0 ? 0 : (int) queue.size() / 64 * 64;
+                CHECK (out[(size_t) w]->write (queue.data(), done) == done);
+                queue.erase (queue.begin(), queue.begin() + done);
+            }
+        }
+
+        CHECK (waits == 1);
+        CHECK (silentBlocks > 0);
+        CHECK (played > silentBlocks * 5);
+        CHECK (wrong == 0);
+        if (wrong != 0)
+            std::fprintf (stderr, "  block %d: %d samples out of step, %d blocks played, %d silent\n", block, wrong, played, silentBlocks);
     }
 }
 
@@ -5262,6 +5380,19 @@ static void testSofaLoaderAndRenderer()
         r.publishSet (cooked);
         r.processBlockBegin();
         CHECK (r.hasActiveSet());
+        {
+            // Another block size: its rows are of another length, so not one block
+            // of it is played (audit 2026-12-25, audio-N12)
+            SofaHrtfRenderer resized;
+            resized.prepare (fs, block, 1);
+            resized.publishSet (cooked);
+            resized.processBlockBegin();
+            CHECK (resized.hasActiveSet());
+            resized.prepare (fs, block, 1);
+            CHECK (resized.hasActiveSet());
+            resized.prepare (fs, block * 4, 1);
+            CHECK (! resized.hasActiveSet());
+        }
 
         SourceDirection dir;
         dir.azRad = pi / 2.0f;
@@ -6032,6 +6163,223 @@ static void testReverbEngineResetForgetsTheTail()
     engine.startProcessing();
     CHECK (run (40, false) == 0.0f);      // was the old passage, at nearly its level
     CHECK (run (100, true) > 0.01f);      // and it still works
+    engine.stopProcessing();
+}
+
+//==============================================================================
+/** A backend that copies its input, and can be held up like a stalled GPU. */
+struct CopyingBackend
+{
+    int channels = 0, block = 0;
+    std::atomic<bool> held { false };
+    std::string error;
+
+    bool processBlock (const float* const* in, float* const* out)
+    {
+        while (held.load())
+            std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        for (int ch = 0; ch < channels; ++ch)
+            std::memcpy (out[ch], in[ch], (size_t) block * sizeof (float));
+        return true;
+    }
+    bool isReady() const { return true; }
+    const std::string& getLastError() const { return error; }
+    double getLastLaunchMs() const { return 0.0; }
+};
+
+/** What an underrun replaced with silence used to stay in the queue: each one
+    made every later block a block late, for good (audit 2026-12-25, audio-N9). */
+static void testGpuPipelineComesBackOnTime()
+{
+    constexpr int channels = 8, block = 64, depth = 3;
+    CopyingBackend backend;
+    backend.channels = channels;
+    backend.block = block;
+
+    spatcore::gpu::GpuAsyncPipelineT<CopyingBackend> pipeline;
+    CHECK (pipeline.prepare (&backend, channels, channels, block, 48000.0, depth));
+
+    juce::AudioBuffer<float> in (channels, block), out (channels, block);
+    int now = 0;   // index of the next sample pushed; each sample carries its own
+    const auto run = [&] (int blocks, bool check)
+    {
+        int wrong = 0;
+        for (int b = 0; b < blocks; ++b)
+        {
+            for (int ch = 0; ch < channels; ++ch)
+                for (int i = 0; i < block; ++i)
+                    in.setSample (ch, i, (float) (now + i));
+            pipeline.pushInput (in, channels, 0, block);
+            now += block;
+            std::this_thread::sleep_for (std::chrono::milliseconds (2));
+            pipeline.popOutput (out, channels, 0, block);
+            if (check)
+                for (int ch = 0; ch < channels; ++ch)
+                    for (int i = 0; i < block; ++i)
+                        if (out.getSample (ch, i) != (float) (now - block + i - depth * block))
+                            ++wrong;
+        }
+        return wrong;
+    };
+
+    run (depth + 2, false);
+    CHECK (run (20, true) == 0);
+
+    for (const int stalled : { 5, 40 })   // a hiccup, and one longer than the rings
+    {
+        const auto before = pipeline.getUnderrunCount();
+        backend.held = true;
+        run (stalled, false);
+        backend.held = false;
+        CHECK (pipeline.getUnderrunCount() > before);
+        run (30, false);
+        CHECK (run (20, true) == 0);      // was late by every block of the stall
+    }
+    pipeline.release();
+}
+
+/** Dragging an IR's length or trim stages a new one at every step: the tail not
+    loaded yet used to be silent meanwhile (audit 2026-12-26, audio-R16). */
+static void testGpuIrKeepsItsTailWhileReloading()
+{
+    spatcore::gpu::IrConvHostState host;
+    CHECK (host.prepare (1, 64, 64 * 20));
+    std::vector<float> spectra ((size_t) (host.getSegCapacity() * host.getFftLen()));
+    const std::vector<float> response (64 * 20, 0.5f);
+    const auto launch = [&] { host.consumeStagedIr(); host.loadMoreSegments (spectra.data(), 4); };
+
+    host.stageIr (response.data(), 64 * 20);
+    launch();
+    CHECK (host.getSegmentsLoaded() == 4);
+    for (int i = 0; i < 4; ++i)
+        launch();
+    CHECK (host.getSegmentsLoaded() == 20);
+
+    host.stageIr (response.data(), 64 * 10);
+    launch();
+    CHECK (host.getSegmentsLoaded() == 20);     // was 4
+    CHECK (host.getLoadCursor() == 4);
+    launch();
+    launch();
+    CHECK (host.getSegmentsLoaded() == 10);     // all in: only now is it the shorter one
+
+    host.stageIr (nullptr, 0);                  // another file
+    host.stageIr (response.data(), 64 * 20);
+    launch();
+    CHECK (host.getSegmentsLoaded() == 4);
+}
+
+/** prepare() on a running detector: the window kept the old squares and the sum
+    did not, so the level read low for good (audit 2026-12-25, audio-N13). */
+static void testLevelDetectorsStartAfresh()
+{
+    spatcore::dsp::LiveSourceLevelDetector live;
+    spatcore::dsp::OutputLevelDetector output;
+    juce::Random random (5);
+    const auto feed = [&]
+    {
+        for (int i = 0; i < 48000; ++i)
+        {
+            const float v = random.nextFloat() - 0.5f;
+            live.processSample (v);
+            output.processSample (v);
+        }
+    };
+
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        live.prepare (48000.0);
+        output.prepare (48000.0);
+        feed();
+        CHECK (std::abs (live.getRmsLevelDb() + 10.8f) < 0.3f);      // uniform +-0.5
+        CHECK (std::abs (output.getRmsLevelDb() + 10.8f) < 0.3f);
+    }
+}
+
+/** One wake for several blocks: the feed used to take one and leave the rest in
+    the ring, a delay for good (audit 2026-12-25, audio-N10). */
+static void testReverbFeedCatchesUp()
+{
+    using namespace spatcore::reverb;
+    constexpr int block = 256, inputs = 2, nodes = 2;
+
+    ReverbEngine engine;
+    engine.prepareToPlay (48000.0, block, nodes);
+
+    std::vector<std::unique_ptr<spatcore::rt::SharedInputRingBuffer>> rings;
+    for (int i = 0; i < inputs; ++i)
+    {
+        rings.push_back (std::make_unique<spatcore::rt::SharedInputRingBuffer>());
+        rings.back()->setSize (block * 4);
+    }
+    const std::vector<float> levels ((size_t) (inputs * nodes), 1.0f), data ((size_t) block, 0.1f);
+    ReverbFeedThread feed;
+    feed.prepare (rings, &engine, levels.data(), nullptr, nullptr, nodes, inputs, nodes, block, 1, 48000.0);
+    feed.startThread();
+
+    const auto write = [&] (int blocks)
+    {
+        for (int b = 0; b < blocks; ++b)
+            for (auto& ring : rings)
+                ring->write (data.data(), block);
+        feed.notifyInputAvailable();
+        juce::Thread::sleep (60);
+    };
+
+    write (3);
+    CHECK (feed.getBatchCount() == 3);      // was 1
+    write (9);                              // more than the ring holds: only the newest block is whole
+    CHECK (feed.getBatchCount() == 4);
+    write (1);
+    CHECK (feed.getBatchCount() == 5);
+    CHECK (rings.front()->getTotalWritten() == (std::uint64_t) (13 * block));
+    feed.stopThread (1000);
+}
+
+/** Size is the length of the delay lines. It did nothing until something else
+    rebuilt the reverb (audit 2026-12-25, audio-N11). */
+static void testFdnSizeTakesEffect()
+{
+    using namespace spatcore::reverb;
+    constexpr int block = 256;
+
+    ReverbEngine engine;
+    engine.prepareToPlay (48000.0, block, 1);
+    engine.setAlgorithmType (ReverbEngine::FDN);
+    engine.startProcessing();
+
+    std::vector<float> data ((size_t) block);
+    const auto step = [&] (float impulse)
+    {
+        std::fill (data.begin(), data.end(), 0.0f);
+        data[0] = impulse;
+        engine.pushNodeInput (0, data.data(), block);
+        juce::Thread::sleep (6);
+        engine.pullNodeOutput (0, data.data(), block);
+    };
+    const auto samplesToFirstEcho = [&] (float size)
+    {
+        AlgorithmParameters parameters;
+        parameters.fdnSize = size;
+        parameters.rt60 = 0.2f;
+        parameters.diffusion = 0.0f;
+        engine.setAlgorithmParameters (parameters);
+        for (int b = 0; b < 160; ++b)       // settle 250 ms, fades 2 x 50 ms, and the old tail
+            step (0.0f);
+
+        for (int b = 0; b < 20; ++b)
+        {
+            step (b == 0 ? 1.0f : 0.0f);
+            for (int i = 0; i < block; ++i)
+                if (std::abs (data[(size_t) i]) > 1.0e-3f)
+                    return b * block + i;
+        }
+        return -1;
+    };
+
+    const int small = samplesToFirstEcho (0.5f), large = samplesToFirstEcho (2.0f);
+    CHECK (small >= 0 && large >= 0);
+    CHECK (large - small > 350);            // the shortest line, 337 samples: 505 more, +-6 %
     engine.stopProcessing();
 }
 
@@ -16597,6 +16945,12 @@ int main()
         testIrReverbIsSilentUntilItsIrIsLoaded();
         testReverbEngineUnloadsItsIr();
         testReverbEngineResetForgetsTheTail();
+        testLateWorkersComeBackInStep();
+        testGpuPipelineComesBackOnTime();
+        testGpuIrKeepsItsTailWhileReloading();
+        testLevelDetectorsStartAfresh();
+        testReverbFeedCatchesUp();
+        testFdnSizeTakesEffect();
         testReverbReturnProcessorMatrixStride();
         testReverbReturnProcessorAccumulatesOntoDirect();
         testReverbReturnProcessorPerOutputDelay();

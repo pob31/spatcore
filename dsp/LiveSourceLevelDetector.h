@@ -44,9 +44,9 @@ public:
 
         // RMS buffer: window = sampleRate / 5 (~200ms at 48kHz)
         rmsWindowSize = static_cast<int>(sampleRate / 5.0);
-        rmsBuffer.resize(rmsWindowSize, 0.0f);
+        rmsBuffer.assign(static_cast<size_t>(rmsWindowSize), 0.0f);   // not resize: the sum below starts from nothing
         rmsWritePos = 0;
-        rmsSumSquared = 0.0f;
+        rmsSumSquared = 0.0;
 
         // Gain smoothing coefficients
         // Attack: 96 samples (~2ms at 48kHz)
@@ -123,7 +123,7 @@ public:
         rmsWritePos = (rmsWritePos + 1) % rmsWindowSize;
 
         // Calculate RMS level
-        float rmsLevel = std::sqrt(rmsSumSquared / static_cast<float>(rmsWindowSize));
+        float rmsLevel = std::sqrt(static_cast<float>(juce::jmax(0.0, rmsSumSquared) / rmsWindowSize));
 
         // Convert to dB
         float rmsDb = (rmsLevel > 1e-10f)
@@ -190,7 +190,7 @@ public:
      */
     float getRmsLevelDb() const
     {
-        float rms = std::sqrt(rmsSumSquared / static_cast<float>(rmsWindowSize));
+        float rms = std::sqrt(static_cast<float>(juce::jmax(0.0, rmsSumSquared) / rmsWindowSize));
         return (rms > 1e-10f) ? 20.0f * std::log10(rms) : -200.0f;
     }
 
@@ -254,7 +254,7 @@ private:
     std::vector<float> rmsBuffer;
     int rmsWindowSize = 9600;
     int rmsWritePos = 0;
-    float rmsSumSquared = 0.0f;
+    double rmsSumSquared = 0.0;   // double: a running sum in float drifts over an hour
 
     // Gain smoothing
     float peakGainSmoothed = 1.0f;

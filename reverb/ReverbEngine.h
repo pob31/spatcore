@@ -737,6 +737,8 @@ private:
                 algorithm->setParameters (currentParams);
         }
 
+        rebuildFdnForItsSize (numSamples);
+
         // Apply pending pre/post processor parameter changes
         if (preParamsChanged.load (std::memory_order_acquire))
         {
@@ -882,6 +884,34 @@ private:
                                      std::chrono::steady_clock::now() - engineBlockStart).count(),
                                  std::memory_order_relaxed);
         engineBlockCounter.fetch_add (1, std::memory_order_relaxed);
+    }
+
+    /** Engine thread. The FDN's Size is the length of its delay lines, fixed
+        when it is built: a new one means a new network, behind the same fade as
+        a change of algorithm. Not before the value has settled, so a slider
+        being dragged makes one fade, not one per step. */
+    void rebuildFdnForItsSize (int numSamples)
+    {
+        if (currentAlgorithmType != FDN || currentParams.fdnSize == installedFdnSize)
+        {
+            fdnSizeSettled = 0;
+            return;
+        }
+
+        if (currentParams.fdnSize != fdnSizeSeen)
+        {
+            fdnSizeSeen = currentParams.fdnSize;
+            fdnSizeSettled = 0;
+        }
+
+        fdnSizeSettled += numSamples;
+        if (fdnSizeSettled < static_cast<int> (sampleRate * 0.25))
+            return;
+
+        fdnSizeSettled = 0;
+        fdnBackendChangeRequested.store (true, std::memory_order_release);
+        int none = FadeNone;
+        fadeState.compare_exchange_strong (none, FadingOut, std::memory_order_acq_rel);
     }
 
 #if WFS_GPU_NATIVE
@@ -1081,11 +1111,8 @@ private:
         {
             auto gpu = std::make_unique<ReverbFDNAlgorithmGPU>();
             gpu->setDeviceId (deviceId);
+            gpu->setParameters (currentParams);   // first: prepare() sizes the delay lines
             if (sampleRate > 0)
-                // prepare() with the GPU instance's DEFAULT fdnSize (1.0), exactly
-                // like the CPU FDNAlgorithm whose prepare() runs before its own
-                // setParameters — so the delay lengths match for A/B parity. The
-                // generic install path below pushes the live params (coeffs only).
                 gpu->prepare (sampleRate, internalBlockSize, numReverbNodes);
 
             if (gpu->isReady())
@@ -1182,6 +1209,11 @@ private:
         // GPU instance's prepare() no-ops here — already done in the factory).
         if (sampleRate > 0)
         {
+            // The FDN sizes its delay lines in prepare().
+            if (type == FDN)
+                newAlgo->setParameters (currentParams);
+            installedFdnSize = currentParams.fdnSize;
+
             newAlgo->prepare (sampleRate, internalBlockSize, numReverbNodes);
             newAlgo->setParallelFor (&parallelPool);
             newAlgo->setParameters (currentParams);
@@ -1255,6 +1287,11 @@ private:
     std::unique_ptr<ReverbAlgorithm> algorithm;
     juce::SpinLock algorithmLock;
     int currentAlgorithmType = -1;  // -1 = none set yet
+
+    // Engine thread: see rebuildFdnForItsSize.
+    float installedFdnSize = 1.0f;
+    float fdnSizeSeen = 1.0f;
+    int fdnSizeSettled = 0;
 
     // Thread-safe parameter passing
     AlgorithmParameters pendingParams;

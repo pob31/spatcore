@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_core/juce_core.h>
+#include <juce_data_structures/juce_data_structures.h>
 #include <deque>
 #include "../osc/OscTransportTypes.h"
 
@@ -50,6 +51,11 @@ struct ChangeSubWrite
     int bandIndex    = -1;   // -1 for non-EQ; 0-based for output-EQ
     juce::var beforeState;   // {paramId: oldValue}
     juce::var afterState;    // {paramId: newValue}
+
+    /** When valid, the write is of these properties of this very node, and goes
+        back as it stands: no coordinates to resolve, and none of the rules a
+        write by name runs. A value of void is a property that was not there. */
+    juce::ValueTree node;
 };
 
 /** One entry in the AI change-record ring buffer.

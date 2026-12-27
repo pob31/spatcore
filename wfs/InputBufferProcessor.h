@@ -2,6 +2,7 @@
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include "../rt/LockFreeRingBuffer.h"
+#include "WorkerAlignment.h"
 #include "../dsp/WFSHighShelfFilter.h"
 #include "../dsp/WFSBiquadFilter.h"
 #include "../dsp/LiveSourceLevelDetector.h"
@@ -95,7 +96,7 @@ public:
 
         // Setup output ring buffers for each output channel
         for (auto& outputBuffer : outputBuffers)
-            outputBuffer->setSize(ringSize);
+            outputBuffer->setSize(WorkerAlignment::outputRingSize(maxBlockSize));
 
         // Initialize HF filters
         for (auto& filter : hfFilters)
@@ -142,12 +143,31 @@ public:
         lsDetector->prepare(sampleRate);
     }
 
-    // Called by audio thread to push input data
-    void pushInput(const float* data, int numSamples)
+    /** Silence ahead of the first block, for a caller that reads in real time
+        (see WorkerAlignment). After prepare(), before the thread starts. */
+    void primeOutputs(int numSamples)
     {
-        inputRingBuffer.write(data, numSamples);
+        const std::vector<float> silence((size_t)numSamples, 0.0f);
+        for (auto& outputBuffer : outputBuffers)
+            outputBuffer->write(silence.data(), numSamples);
+    }
+
+    /** Samples ready for an output. They are written in order: what the last one
+        has, all of them have. */
+    int getOutputAvailable(int outputChannel) const
+    {
+        return outputChannel >= 0 && outputChannel < (int)outputBuffers.size()
+                   ? outputBuffers[(size_t)outputChannel]->getAvailableData() : 0;
+    }
+
+    // Called by audio thread to push input data. Returns the samples taken:
+    // fewer when the worker is so far behind that the ring is full.
+    int pushInput(const float* data, int numSamples)
+    {
+        const int taken = inputRingBuffer.write(data, numSamples);
         samplesAvailable.store(inputRingBuffer.getAvailableData(), std::memory_order_release);
         notify();  // Wake worker thread immediately (immune to timer coalescing)
+        return taken;
     }
 
     // Called by audio thread to pull output data for a specific output channel

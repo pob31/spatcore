@@ -4,6 +4,7 @@
 
 #include "HardwareIndexMap.h"
 
+#include <algorithm>
 #include <vector>
 
 namespace spatcore
@@ -107,7 +108,9 @@ public:
         scratch.setSize (rows, blockSize, false, true, true);
         scratch.clear();
 
-        channelPtrs.assign ((size_t) map.numChannels, nullptr);
+        channelPtrs.assign ((size_t) map.numChannels, scratch.getWritePointer (fallbackRow));
+        if (map.numChannels > 0)
+            callbackBuffer.setDataToReferTo (channelPtrs.data(), map.numChannels, blockSize);
         preparedBlockSize = blockSize;
         prepared = true;
 
@@ -168,9 +171,20 @@ public:
                 juce::FloatVectorOperations::clear (storage, n);
         }
 
-        juce::AudioBuffer<float> buffer (channelPtrs.data(), map.numChannels, n);
-        juce::AudioSourceChannelInfo info (&buffer, 0, n);
-        source.getNextAudioBlock (info);
+        // An AudioBuffer over many channels allocates its table of channels, so
+        // the one built with the device is kept, and its table pointed at this
+        // block's. It is preparedBlockSize long: another length gets its own.
+        if (n == preparedBlockSize)
+        {
+            std::copy (channelPtrs.begin(), channelPtrs.end(),
+                       const_cast<float**> (callbackBuffer.getArrayOfWritePointers()));
+            source.getNextAudioBlock (juce::AudioSourceChannelInfo (&callbackBuffer, 0, n));
+        }
+        else
+        {
+            juce::AudioBuffer<float> buffer (channelPtrs.data(), map.numChannels, n);
+            source.getNextAudioBlock (juce::AudioSourceChannelInfo (&buffer, 0, n));
+        }
 
         // Outputs past the addressed range were never written. Compact output
         // indices are assigned in increasing hardware order, so those are
@@ -212,6 +226,7 @@ private:
     std::vector<int> scratchRowForHw;   // hw -> scratch row, or -1 when it aliases device output
     std::vector<float*> channelPtrs;    // rebuilt per block; no allocation (capacity is fixed here)
     juce::AudioBuffer<float> scratch;
+    juce::AudioBuffer<float> callbackBuffer;   // over the channels in channelPtrs
     int fallbackRow = 0;
     int numAddressedOutputs = 0;
     int preparedBlockSize = 0;

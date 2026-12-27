@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace spatcore::gpu {
@@ -62,6 +63,7 @@ public:
         ringHead = segCapacity - 1;   // first advance lands on slot 0
 
         irTimeDomain.clear();
+        loadCursor = 0;
         segmentsLoaded.store (0, std::memory_order_relaxed);
         segTotal.store (0, std::memory_order_relaxed);
 
@@ -74,7 +76,11 @@ public:
     int getSegCapacity() const noexcept  { return segCapacity; }
     int getRingHead() const noexcept     { return ringHead; }
 
-    /** Diagnostics (any thread). */
+    /** Pump thread: the segment the next loadMoreSegments() starts at. */
+    int getLoadCursor() const noexcept     { return loadCursor; }
+
+    /** Any thread: the segments the kernel has to run over. While a new IR loads
+        over a longer one, that still includes the end of the old. */
     int getSegmentsLoaded() const noexcept { return segmentsLoaded.load (std::memory_order_relaxed); }
     int getSegmentsTotal() const noexcept  { return segTotal.load (std::memory_order_relaxed); }
 
@@ -83,11 +89,17 @@ public:
     //==========================================================================
 
     /** Hands a final mono IR (already trimmed/resampled/normalised) to the
-        pump. Extra samples beyond the device allocation are dropped. */
+        pump. Extra samples beyond the device allocation are dropped.
+
+        The new IR replaces the old one segment by segment, so the reverb keeps
+        sounding while its length or trim is being dragged. Stage an empty IR
+        first to start from silence instead, for another file. */
     void stageIr (const float* monoIr, int numSamples)
     {
         const int n = std::max (0, std::min (numSamples, maxIrSamples));
         std::lock_guard<std::mutex> lock (stageMutex);
+        if (n == 0)
+            stagedFresh = true;
         staged.assign (monoIr, monoIr + n);
         stagedDirty.store (true, std::memory_order_release);
     }
@@ -123,10 +135,12 @@ public:
         stagedDirty.store (false, std::memory_order_release);
         irTimeDomain = std::move (staged);
         staged.clear();
-        segmentsLoaded.store (0, std::memory_order_relaxed);
-        segTotal.store ((int) ((irTimeDomain.size() + (size_t) blockSize - 1)
-                               / (size_t) blockSize),
-                        std::memory_order_relaxed);
+        const int total = (int) ((irTimeDomain.size() + (size_t) blockSize - 1)
+                                 / (size_t) blockSize);
+        if (std::exchange (stagedFresh, false) || total == 0)
+            segmentsLoaded.store (0, std::memory_order_relaxed);
+        loadCursor = 0;
+        segTotal.store (total, std::memory_order_relaxed);
     }
 
     /** FFTs up to maxSegments pending IR segments into
@@ -136,7 +150,7 @@ public:
     int loadMoreSegments (float* irSpectraBase, int maxSegments)
     {
         const int total = segTotal.load (std::memory_order_relaxed);
-        int loaded = segmentsLoaded.load (std::memory_order_relaxed);
+        int loaded = loadCursor;
         int written = 0;
 
         while (loaded < total && written < maxSegments)
@@ -154,7 +168,7 @@ public:
         }
 
         if (written > 0)
-            segmentsLoaded.store (loaded, std::memory_order_relaxed);
+            segmentsWritten (loaded);
         return written;
     }
 
@@ -259,7 +273,7 @@ public:
     int loadMoreSegments (float* irSpectraBase, int maxSegments, GpuHostWorkPool& pool)
     {
         const int total  = segTotal.load (std::memory_order_relaxed);
-        const int before = segmentsLoaded.load (std::memory_order_relaxed);
+        const int before = loadCursor;
 
         int count = std::min (total - before, maxSegments);
         if (count > kMaxLoadSegmentsPerLaunch)
@@ -281,11 +295,19 @@ public:
             fft.forward (scratch, irSpectraBase + (size_t) seg * (size_t) fftLen, scratch);
         });
 
-        segmentsLoaded.store (before + count, std::memory_order_relaxed);
+        segmentsWritten (before + count);
         return count;
     }
 
 private:
+    void segmentsWritten (int upTo) noexcept
+    {
+        loadCursor = upTo;
+        const int total = segTotal.load (std::memory_order_relaxed);
+        const int playing = segmentsLoaded.load (std::memory_order_relaxed);
+        segmentsLoaded.store (upTo >= total ? total : std::max (playing, upTo), std::memory_order_relaxed);
+    }
+
     IrHostFft fft;
 
     int numNodes = 0;
@@ -303,11 +325,13 @@ private:
     // Engine thread -> pump thread IR handoff
     std::mutex stageMutex;
     std::vector<float> staged;
+    bool stagedFresh = false;              // under stageMutex
     std::atomic<bool> stagedDirty { false };
     std::atomic<bool> resetRequested { false };
 
     // Progressive loader state (pump thread; atomics only for diagnostics)
     std::vector<float> irTimeDomain;
+    int loadCursor = 0;
     std::atomic<int> segmentsLoaded { 0 };
     std::atomic<int> segTotal { 0 };
 };

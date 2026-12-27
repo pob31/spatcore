@@ -325,8 +325,17 @@ juce::String MCPDispatcher::handleToolsCall (const juce::var& id, const juce::va
                                  "Tool execution timed out: " + name);
     }
 
-    if (recordPtr != nullptr && result.success)
+    // A call that found nothing to change says so in its result. Filed, it would
+    // be an entry with no description and nothing to undo.
+    const bool wroteNothing = record.operatorDescription.isEmpty() && record.subWrites.empty()
+                              && record.beforeState.isVoid() && record.afterState.isVoid();
+
+    if (recordPtr != nullptr && result.success && ! wroteNothing)
     {
+        // Undo steps over a record it has no value to put back from
+        if (record.subWrites.empty() && ! record.beforeState.isObject())
+            record.undoable = false;
+
         ringBuffer.push (record);
 
         // Standard undo/redo: a fresh state-modifying tool call invalidates
@@ -562,6 +571,8 @@ bool MCPDispatcher::runOnMessageThread (const ToolDescriptor& tool,
     // refs drop and the payload destructs once the lambda runs.
     struct Payload
     {
+        enum Progress { waiting, started, abandoned };
+        std::atomic<int> progress { 0 };
         juce::var args;
         ChangeRecord record;
         bool wantsRecord = false;
@@ -599,6 +610,11 @@ bool MCPDispatcher::runOnMessageThread (const ToolDescriptor& tool,
 
     juce::MessageManager::callAsync ([payload]()
     {
+        // The caller has been told this did not happen, and may have asked again
+        int expected = Payload::waiting;
+        if (! payload->progress.compare_exchange_strong (expected, Payload::started))
+            return;
+
         spatcore::control::osc::OriginTagScope originScope { spatcore::control::osc::OriginTag::MCP };
         ChangeRecord* recordPtr = payload->wantsRecord ? &payload->record : nullptr;
         try
@@ -618,7 +634,15 @@ bool MCPDispatcher::runOnMessageThread (const ToolDescriptor& tool,
     });
 
     if (! payload->done.wait (toolTimeoutMs))
-        return false;
+    {
+        int expected = Payload::waiting;
+        if (payload->progress.compare_exchange_strong (expected, Payload::abandoned))
+            return false;   // it never will run
+
+        // It is running: what it changes needs its record
+        if (! payload->done.wait (30000))
+            return false;
+    }
 
     outResult = std::move (payload->result);
     if (record != nullptr)

@@ -238,6 +238,11 @@ public:
             outputProcessors.push_back(std::move(processor));
         }
 
+        alignment.prepare((int)outputProcessors.size(), blockSize);
+        discarded.setSize(1, blockSize);
+        for (auto& processor : outputProcessors)
+            processor->primeOutputs(WorkerAlignment::headStart(blockSize));
+
         // Start threads AFTER all processors are created and prepared
         for (auto& processor : outputProcessors)
         {
@@ -277,11 +282,15 @@ public:
             buf->setSize(juce::jmax(blockSize, OutputBufferProcessor::processingBlockSize) * 4);
         }
 
+        alignment.prepare((int)outputProcessors.size(), blockSize);
+        discarded.setSize(1, blockSize);
+
         // Re-prepare and restart output processors
         for (auto& processor : outputProcessors)
         {
             processor->prepare(sampleRate, blockSize);
             processor->setSharedInputBuffers(sharedInputBuffers);
+            processor->primeOutputs(WorkerAlignment::headStart(blockSize));
             processor->setProcessingEnabled(processingEnabled);
             processor->setWorkgroupCoordinator(workgroupCoordinator);
             spatcore::rt::startAudioThread (*processor, juce::Thread::RealtimeOptions{}
@@ -355,13 +364,23 @@ public:
 
         // Pull processed outputs from each output processor
         int numOutputs = juce::jmin(numOutputChannels, totalChannels, (int)outputProcessors.size());
+        const auto ready = [this](int output) { return outputProcessors[(size_t)output]->getOutputAvailable(); };
+
+        if (! alignment.begin(numOutputs, numSamples, ready))
+            return;
+
+        discarded.setSize(1, juce::jmax(numSamples, discarded.getNumSamples()), false, false, true);
         for (int outChannel = 0; outChannel < numOutputs; ++outChannel)
         {
-            if (outputProcessors[outChannel] == nullptr)
-                continue;
+            auto& processor = *outputProcessors[(size_t)outChannel];
+            const auto gap = processor.getInputGap();   // before what is ready, which may be past it
+            const auto now = alignment.read(outChannel, ready(outChannel), numSamples, gap);
 
-            auto* outputData = bufferToFill.buffer->getWritePointer(outChannel, bufferToFill.startSample);
-            outputProcessors[outChannel]->pullOutput(outputData, numSamples);
+            for (int left = now.skip; left > 0; left -= juce::jmin(left, numSamples))
+                processor.pullOutput(discarded.getWritePointer(0), juce::jmin(left, numSamples));
+
+            if (now.play)
+                processor.pullOutput(bufferToFill.buffer->getWritePointer(outChannel, bufferToFill.startSample), numSamples);
         }
     }
 
@@ -557,6 +576,9 @@ private:
     int storedNumOutputs = 0;
     double cachedSampleRate = 48000.0;
     AudioWorkgroupCoordinator* workgroupCoordinator = nullptr;
+
+    WorkerAlignment alignment;
+    juce::AudioBuffer<float> discarded;   // audio callback only
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OutputBufferAlgorithm)
 };

@@ -71,6 +71,12 @@ public:
             outputDetectors.push_back(std::move(detector));
         }
 
+        alignment.prepare((int)inputProcessors.size(), blockSize);
+        inputPushed.assign(inputProcessors.size(), {});
+        tempBuffer.setSize(1, blockSize);
+        for (auto& processor : inputProcessors)
+            processor->primeOutputs(WorkerAlignment::headStart(blockSize));
+
         // Start threads AFTER all processors are created and prepared
         for (auto& processor : inputProcessors)
         {
@@ -89,10 +95,15 @@ public:
         for (auto& processor : inputProcessors)
             processor->stopThread(1000);
 
+        alignment.prepare((int)inputProcessors.size(), blockSize);
+        inputPushed.assign(inputProcessors.size(), {});
+        tempBuffer.setSize(1, blockSize);
+
         // Re-prepare input processors and restart
         for (auto& processor : inputProcessors)
         {
             processor->prepare(sampleRate, blockSize);
+            processor->primeOutputs(WorkerAlignment::headStart(blockSize));
             processor->setProcessingEnabled(processingEnabled);
             processor->setWorkgroupCoordinator(workgroupCoordinator);
             spatcore::rt::startAudioThread (*processor, juce::Thread::RealtimeOptions{}
@@ -127,7 +138,12 @@ public:
             if (inputProcessors[inChannel] != nullptr)
             {
                 auto* inputData = inputBuffer.getReadPointer(inChannel, bufferToFill.startSample);
-                inputProcessors[inChannel]->pushInput(inputData, numSamples);
+                const int taken = inputProcessors[inChannel]->pushInput(inputData, numSamples);
+
+                auto& pushed = inputPushed[(size_t)inChannel];
+                pushed.taken += (std::uint32_t)taken;
+                if (taken < numSamples)
+                    pushed.gap = { pushed.taken, pushed.gap.lost + (std::uint32_t)(numSamples - taken) };
             }
         }
 
@@ -135,19 +151,26 @@ public:
         bufferToFill.clearActiveBufferRegion();
 
         // Step 3: Sum outputs from all input processors to output channels
-        juce::AudioBuffer<float> tempBuffer(1, numSamples);
+        tempBuffer.setSize(1, juce::jmax(numSamples, tempBuffer.getNumSamples()), false, false, true);
+        const int numOutputs = juce::jmin(numOutputChannels, totalChannels, cachedNumOutputs);
+        const auto ready = [this, numOutputs](int input) { return inputProcessors[(size_t)input]->getOutputAvailable(numOutputs - 1); };
+        const bool reading = numOutputs > 0 && alignment.begin(numChannels, numSamples, ready);
 
-        for (int inChannel = 0; inChannel < numChannels; ++inChannel)
+        for (int inChannel = 0; reading && inChannel < numChannels; ++inChannel)
         {
-            if (inputProcessors[inChannel] == nullptr)
-                continue;
+            const auto now = alignment.read(inChannel, ready(inChannel), numSamples, inputPushed[(size_t)inChannel].gap);
 
             // Loop over all output channels
-            int numOutputs = juce::jmin(numOutputChannels, totalChannels);
             for (int outChannel = 0; outChannel < numOutputs; ++outChannel)
             {
                 auto* outputData = bufferToFill.buffer->getWritePointer(outChannel, bufferToFill.startSample);
                 auto* tempData = tempBuffer.getWritePointer(0);
+
+                for (int left = now.skip; left > 0; left -= juce::jmin(left, numSamples))
+                    inputProcessors[inChannel]->pullOutput(outChannel, tempData, juce::jmin(left, numSamples));
+
+                if (! now.play)
+                    continue;
 
                 // Pull processed data from this input processor for this output channel
                 int samplesRead = inputProcessors[inChannel]->pullOutput(outChannel, tempData, numSamples);
@@ -330,6 +353,10 @@ private:
     std::vector<std::unique_ptr<OutputLevelDetector>> outputDetectors;
     std::atomic<bool> outputMeteringEnabled{false};
     int cachedNumOutputs = 0;
+    WorkerAlignment alignment;
+    struct Pushed { std::uint32_t taken = 0; WorkerAlignment::Gap gap; };
+    std::vector<Pushed> inputPushed;       // per input; audio callback only
+    juce::AudioBuffer<float> tempBuffer;   // audio callback only
     double cachedSampleRate = 48000.0;
     AudioWorkgroupCoordinator* workgroupCoordinator = nullptr;
 

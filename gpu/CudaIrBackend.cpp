@@ -282,7 +282,7 @@ bool CudaIrBackend::processBlock (const float* const* inputs, float* const* outp
     // upload exactly the freshly written contiguous segment range.
     m.host.consumeStagedIr();
     {
-        const int before = m.host.getSegmentsLoaded();
+        const int before = m.host.getLoadCursor();
         // M3: budgeted IR-segment FFTs run across the pool (per-segment scratch),
         // removing IR-load pump spikes. Bit-identical to the sequential loader.
         const int written = m.host.loadMoreSegments (m.hIrSpectra, kIrSegmentsPerLaunch, m.pool);

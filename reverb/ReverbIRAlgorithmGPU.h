@@ -168,6 +168,8 @@ public:
         irFileDurationSec = cachedIRSampleRate > 0.0
             ? (float) (cachedIRBuffer.getNumSamples() / cachedIRSampleRate)
             : 0.0f;
+        if (backend)
+            backend->stageIr (nullptr, 0);   // another file: none of the old one with it
         stageIr();
     }
 

@@ -72,6 +72,7 @@ public:
     {
         stopTimer();
         topologySource.setActive (false);
+        endTouches ([] (int) { return true; });
     }
 
     //==============================================================================
@@ -131,6 +132,23 @@ public:
         if (zoneId >= 0)
             zoneToInput[zoneId] = inputChannel;
 
+        updateZoneColours();
+    }
+
+    /** All the assignments at once (zoneId -> input), for a new show or a list of
+        inputs that has changed. A touch on a zone whose input is another one now
+        ends: it was moving the input it started on. */
+    void assignZones (const std::map<int, int>& zones)
+    {
+        if (zones == zoneToInput)
+            return;
+
+        endTouches ([this, &zones] (int zoneId)
+        {
+            const auto now = zones.find (zoneId);
+            return now == zones.end() || now->second != getInputForZone (zoneId);
+        });
+        zoneToInput = zones;
         updateZoneColours();
     }
 
@@ -267,6 +285,23 @@ public:
         if (lightpads.size() > static_cast<size_t> (maxPads))
             lightpads.resize (maxPads);
 
+        // A pad that goes takes its lift-off with it, and a pad that changes
+        // place has other zones from here on: end what is being touched.
+        endTouches ([this, &lightpads] (int zoneId)
+        {
+            for (auto& dev : devices)
+            {
+                const int pad = dev->getPadIndex();
+                bool isOnPad = false;
+                for (int q = 0; q < 4; ++q)
+                    isOnPad = isOnPad || zoneId == encodeZoneId (pad, q);
+                if (isOnPad)
+                    return pad < 0 || pad >= static_cast<int> (lightpads.size())
+                        || lightpads[static_cast<size_t> (pad)].block->uid != dev->getBlockUID();
+            }
+            return true;
+        });
+
         // Remove devices whose blocks are no longer in the topology
         devices.erase (
             std::remove_if (devices.begin(), devices.end(),
@@ -359,6 +394,19 @@ private:
     };
 
     std::map<int, ZoneTouchAccum> zoneTouchState;
+
+    /** End the touches on the zones `which` picks, as a finger lifting would. */
+    template <typename Which>
+    void endTouches (Which&& which)
+    {
+        std::vector<int> ending;
+        for (const auto& [zoneId, touch] : zoneTouchState)
+            if (touch.active && which (zoneId))
+                ending.push_back (zoneId);
+
+        for (int zoneId : ending)
+            handleZoneTouch (zoneId, 0.0f, 0.0f, 0.0f, false, true);
+    }
 
     //==============================================================================
     void handleZoneTouch (int zoneId, float dx, float dy, float pressure,
