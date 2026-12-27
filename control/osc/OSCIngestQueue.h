@@ -134,7 +134,13 @@ public:
     void push (juce::MemoryBlock data,
                juce::String senderIP,
                int port,
-               ConnectionMode transport);
+               ConnectionMode transport,
+               int senderPort = 0);
+
+    /** While an item is being dispatched, the port it was sent FROM (0 when
+     *  the receiver did not say, and outside a dispatch): with the address it
+     *  tells two programs on one computer apart. For the dispatching thread. */
+    int getDispatchingSenderPort() const noexcept { return dispatchingSenderPort; }
 
     /** Counters for diagnostics. */
     uint64_t getDroppedTotal()      const noexcept { return droppedTotal.load(); }
@@ -170,6 +176,7 @@ private:
         juce::MemoryBlock data;
         juce::String      senderIP;
         int               port = 0;
+        int               senderPort = 0;
         ConnectionMode    transport = ConnectionMode::UDP;
         juce::String      key;   // coalesce key; empty for a FIFO item
     };
@@ -223,6 +230,7 @@ private:
     double                lastDropReportMs       = 0.0;
 
     DispatchFn   dispatch;
+    int          dispatchingSenderPort = 0;
     DropReportFn dropReport;
     std::atomic<int> maxItemsPerTick { 32 };
     std::atomic<size_t> fifoCap { 256 };

@@ -2693,6 +2693,12 @@ static void testMcpDispatcherTakesAnAppsCatalogAndRunsOnTheCaller()
     };
     tools.registerTool (probe);
 
+    // Harmless unless asked for everything
+    ToolDescriptor sometimes = probe;
+    sometimes.name = "sometimes";
+    sometimes.tierForArgs = [] (const juce::var& args) { return args.getProperty ("all", false) ? 2 : 0; };
+    tools.registerTool (sometimes);
+
     MCPDispatcher dispatcher ({ "spatcore-tests", "0", "" },
                               tools, records, undo, resources, prompts, tier, log);
     dispatcher.setHandlerThread (MCPDispatcher::HandlerThread::callerThread);
@@ -2718,6 +2724,16 @@ static void testMcpDispatcherTakesAnAppsCatalogAndRunsOnTheCaller()
     worker.join();
     CHECK (reply.contains ("here") && ! reply.contains ("Tool error"));
     CHECK (ranOn == asker);
+
+    const auto sometimesWith = [&] (const juce::String& args)
+    {
+        return dispatcher.handleRequest (R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sometimes","arguments":)" + args + "}}", context);
+    };
+    CHECK (! sometimesWith ("{}").contains ("confirmation_token"));
+    reply = sometimesWith (R"({"all":true})");
+    CHECK (reply.contains ("confirmation_token") && ! reply.contains ("here"));
+    const auto token = juce::JSON::parse (reply)["result"]["tier_enforcement"]["confirmation_token"].toString();
+    CHECK (sometimesWith (R"({"all":true,"confirm":")" + token + R"("})").contains ("here"));
 
     // The built-in catalogs are still what the default constructors give.
     MCPPromptRegistry builtIn;
@@ -2873,6 +2889,17 @@ static void testOscIngestQueueTakesABurst()
             queue.push (bundle(), "127.0.0.1", 9000, ConnectionMode::UDP);
 
         CHECK (queue.getDroppedTotal() == 500);
+
+        // Each item brings the port it was sent from, for as long as it is dispatched
+        {
+            OSCIngestQueue two ({});
+            std::vector<int> from;
+            two.setDispatch ([&] (const juce::MemoryBlock&, const juce::String&, int, ConnectionMode) { from.push_back (two.getDispatchingSenderPort()); });
+            two.push (bundle(), "127.0.0.1", 9000, ConnectionMode::UDP, 50001);
+            two.push (bundle(), "127.0.0.1", 9000, ConnectionMode::UDP);
+            two.drainNow();
+            CHECK (from == std::vector<int> ({ 50001, 0 }) && two.getDispatchingSenderPort() == 0);
+        }
 
         // One tick, as the timer would run it (a test runs no message loop:
         // the tracking test before this one has already ended the only one).

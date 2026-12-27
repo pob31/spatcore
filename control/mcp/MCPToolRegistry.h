@@ -64,6 +64,14 @@ struct ToolDescriptor
         to classify them. */
     int tier = 1;
 
+    /** Optional: the tier of one call, from its arguments, for a tool that is
+        harmless in most of its forms and not in one of them (a mute macro that
+        can also mute everything). It raises `tier` and never lowers it. Called
+        on the thread the request came in on, before any handler: it may look
+        at the arguments only, not at the app's state. The tool's schema must
+        declare `confirm`. */
+    std::function<int (const juce::var& args)> tierForArgs;
+
     /** Whether the tool appears in tools/list.
 
         False means "callable but not advertised": tools/call still

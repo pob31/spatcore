@@ -263,7 +263,8 @@ juce::String MCPDispatcher::handleToolsCall (const juce::var& id, const juce::va
     // Tier 3 → also require the operator-controlled gate that allows
     // critical AI actions. Master AI toggle: if disabled, all calls
     // refuse with AIDisabled.
-    const auto tierOutcome = tierEnforcement.evaluate (name, tool->tier, args);
+    const int tierOfCall = tool->tierForArgs ? juce::jmax (tool->tier, tool->tierForArgs (args)) : tool->tier;
+    const auto tierOutcome = tierEnforcement.evaluate (name, tierOfCall, args);
 
     auto buildTierResponse = [this, &id, &tierOutcome, &name] (bool isError)
     {
