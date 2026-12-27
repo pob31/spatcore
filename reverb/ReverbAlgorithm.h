@@ -52,6 +52,12 @@ public:
     /** Prepare for playback. Allocate all buffers. */
     virtual void prepare (double sampleRate, int maxBlockSize, int numNodes) = 0;
 
+    /** How many samples the engine is given, and asked for, in one go: the
+        device's block, at the reverb's rate. Above the engine's own block it
+        calls processBlock() that many times back to back, which an asynchronous
+        implementation has to be deep enough for. Before prepare(). */
+    virtual void setDeviceBlockSize (int) {}
+
     /** Reset all internal state (delay lines, filters) to silence. */
     virtual void reset() = 0;
 

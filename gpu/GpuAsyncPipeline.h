@@ -27,6 +27,7 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <atomic>
 #include <memory>
+#include <cmath>
 #include <vector>
 
 #include "../rt/AudioThreadStart.h"
@@ -47,6 +48,19 @@ public:
 
     GpuAsyncPipelineT() : juce::Thread ("Native GPU Pipeline Pump") {}
     ~GpuAsyncPipelineT() override { release(); }
+
+    /** How many blocks deep for a cushion of about cushionMs. A device block
+        larger than ours is several pushes and pops back to back: the last of
+        them is asked for before the first can have come back, so there have to
+        be that many ready, or they come up short at every device block. */
+    static int depthFor (double cushionMs, double rate, int block, int deviceBlock)
+    {
+        if (rate <= 0.0 || block <= 0)
+            return 4;
+        return juce::jlimit (kMinDepthBlocks, kMaxDepthBlocks,
+                             juce::jmax ((int) std::ceil (cushionMs * rate / (1000.0 * block)),
+                                         (deviceBlock + block - 1) / block));
+    }
 
     /** Takes (non-owning) the prepared backend and starts the pump.
         The backend must already be prepare()d for the same geometry. */

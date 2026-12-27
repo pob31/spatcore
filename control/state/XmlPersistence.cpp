@@ -146,7 +146,10 @@ juce::Array<juce::File> XmlPersistence::listBackups (const juce::File& backupFol
 
     if (backupFolder.isDirectory())
     {
-        auto files = backupFolder.findChildFiles (juce::File::findFiles, false, filePrefix + "_*.*");
+        // By the start of the name, not a wildcard: JUCE splits one at every
+        // comma and semicolon, and a snapshot's name may have some
+        auto files = backupFolder.findChildFiles (juce::File::findFiles, false, "*");
+        files.removeIf ([start = filePrefix + "_"] (const juce::File& f) { return ! f.getFileName().startsWithIgnoreCase (start); });
 
         // Sort by modification time (newest first)
         std::sort (files.begin(), files.end(),

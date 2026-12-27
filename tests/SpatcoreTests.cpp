@@ -508,6 +508,49 @@ static void testRenderersPlayAtSmallBlocks()
     }
 }
 
+/** The Output Buffer worker writes its delay line ahead of the cell it reads:
+    with less than a sample of delay the input landed in the one just read, and
+    came out a second later (audit 2026-12-27, old-1). */
+static void testOutputBufferPlaysShortDelaysNow()
+{
+    constexpr double sr = 48000.0;
+    constexpr int block = 64;
+    for (const float delaySamples : { 0.0f, 0.5f, 1.0f, 10.0f })
+        for (const bool reflection : { false, true })
+        {
+            const float delay = (float) (delaySamples * 1000.0 / sr), one = 1.0f, zero = 0.0f;
+            spatcore::wfs::OutputBufferProcessor worker (0, 1, 1, &delay, reflection ? &zero : &one, &zero,
+                                                         &zero, reflection ? &one : &zero, &zero);
+            std::vector<std::unique_ptr<spatcore::rt::SharedInputRingBuffer>> rings;
+            rings.push_back (std::make_unique<spatcore::rt::SharedInputRingBuffer>());
+            rings.back()->setSize (block * 8);
+            worker.prepare (sr, block);
+            worker.setSharedInputBuffers (rings);
+            worker.setProcessingEnabled (true);
+            worker.startThread();
+
+            std::vector<float> data ((size_t) block);
+            const auto play = [&] (float value)
+            {
+                std::fill (data.begin(), data.end(), value);
+                rings.front()->write (data.data(), block);
+                worker.notifyInputAvailable();
+                for (int wait = 0; worker.getOutputAvailable() < block && wait < 500; ++wait)
+                    juce::Thread::sleep (1);
+                return worker.pullOutput (data.data(), block) == block;
+            };
+
+            for (int b = 0; b < 4; ++b)
+                CHECK (play (0.0f));
+            CHECK (play (0.5f));
+            float heard = 0.0f;
+            for (auto v : data)
+                heard = juce::jmax (heard, std::abs (v));
+            CHECK (heard > 0.2f);        // in the block it was played in, and not a lap of the line later
+            worker.stopThread (1000);
+        }
+}
+
 /** Workers that are late now and then: what is heard is on time or silent,
     never late (audits 2026-09-28 to 2026-12-26: "a late worker leaves a speaker
     behind"). The workers are simulated: each copies what it was given into its
@@ -6361,6 +6404,145 @@ static void testReverbFeedCatchesUp()
     CHECK (feed.getBatchCount() == 5);
     CHECK (rings.front()->getTotalWritten() == (std::uint64_t) (13 * block));
     feed.stopThread (1000);
+}
+
+/** Gives back what it is given: what the engine around it does to the time. */
+struct PassThroughReverb : spatcore::reverb::ReverbAlgorithm
+{
+    void prepare (double, int, int) override {}
+    void reset() override {}
+    void processBlock (const juce::AudioBuffer<float>& in, juce::AudioBuffer<float>& out, int numSamples) override
+    {
+        for (int ch = 0; ch < out.getNumChannels(); ++ch)
+            out.copyFrom (ch, 0, in, ch, 0, numSamples);
+    }
+    void setParameters (const spatcore::reverb::AlgorithmParameters&) override {}
+    void updateGeometry (const std::vector<spatcore::reverb::NodePosition>&) override {}
+};
+
+/** The same through the GPU pipeline, as deep as the GPU reverbs make it. */
+struct PipelinedPassThroughReverb : PassThroughReverb
+{
+    CopyingBackend backend;
+    spatcore::gpu::GpuAsyncPipelineT<CopyingBackend> pipeline;
+    int deviceBlock = 0;
+
+    ~PipelinedPassThroughReverb() override { pipeline.release(); }
+    void setDeviceBlockSize (int numSamples) override { deviceBlock = numSamples; }
+    void prepare (double sampleRate, int block, int nodes) override
+    {
+        pipeline.release();
+        backend.channels = nodes;
+        backend.block = block;
+        CHECK (pipeline.prepare (&backend, nodes, nodes, block, sampleRate,
+                                 pipeline.depthFor (20.0, sampleRate, block, deviceBlock)));
+    }
+    void processBlock (const juce::AudioBuffer<float>& in, juce::AudioBuffer<float>& out, int numSamples) override
+    {
+        pipeline.pushInput (in, in.getNumChannels(), 0, numSamples);
+        pipeline.popOutput (out, out.getNumChannels(), 0, numSamples);
+    }
+};
+
+/** Above 1024 samples a device block is several of the engine's, pushed to the
+    GPU and asked back at once: at a depth of one block, all but the first came
+    back too late, at every device block (audit 2026-12-27, gpu-B1). */
+static void testGpuReverbAtLargeDeviceBlocks()
+{
+    for (const int block : { 512, 1024, 1100, 1536, 2048, 2560, 4096 })
+    {
+        spatcore::reverb::ReverbEngine engine;
+        engine.prepareToPlay (48000.0, block, 1);
+        engine.setAlgorithm (std::make_unique<PipelinedPassThroughReverb>());
+        engine.startProcessing();
+
+        std::vector<float> data ((size_t) block);
+        int silent = 0;
+        for (int b = 0; b < 50; ++b)
+        {
+            std::fill (data.begin(), data.end(), 0.5f);
+            engine.pushNodeInput (0, data.data(), block);
+            engine.pullNodeOutput (0, data.data(), block);
+            for (auto v : data)
+                if (b >= 20 && std::abs (v - 0.5f) > 0.01f)
+                    ++silent;
+            juce::Thread::sleep (6);
+        }
+        engine.stopProcessing();
+        CHECK (silent == 0);
+    }
+}
+
+/** What was played as silence while the feed was held up still arrived, and kept
+    the whole reverb that much later until the next start (audit 2026-12-27,
+    audio-B1). */
+static void testReverbIsOnTimeAfterAHoldUp()
+{
+    using namespace spatcore::reverb;
+
+    struct Case { int block, heldBlocks; };
+    for (const auto& c : { Case { 512, 1 }, { 512, 3 }, { 512, 20 }, { 256, 4 }, { 256, 40 }, { 64, 30 }, { 2048, 2 } })
+    {
+        const int block = c.block;
+        ReverbEngine engine;
+        engine.prepareToPlay (48000.0, block, 1);
+        engine.setAlgorithm (std::make_unique<PassThroughReverb>());
+        engine.startProcessing();
+
+        std::vector<std::unique_ptr<spatcore::rt::SharedInputRingBuffer>> rings;
+        rings.push_back (std::make_unique<spatcore::rt::SharedInputRingBuffer>());
+        rings.back()->setSize (block * 4);
+        const float level = 1.0f;
+        ReverbFeedThread feed;
+        feed.prepare (rings, &engine, &level, nullptr, nullptr, 1, 1, 1, block, 1, 48000.0);
+        feed.startThread();
+
+        std::vector<float> data ((size_t) block);
+        const auto step = [&] (float impulse, bool feedAwake)
+        {
+            std::fill (data.begin(), data.end(), 0.0f);
+            data[0] = impulse;
+            rings.front()->write (data.data(), block);
+            if (feedAwake)
+                feed.notifyInputAvailable();
+            engine.pullNodeOutput (0, data.data(), block);
+            juce::Thread::sleep (3);
+        };
+        const auto samplesToTheImpulse = [&]
+        {
+            int found = -1;
+            for (int b = 0; b * block < 48000 / 2 && found < 0; ++b)
+            {
+                step (b == 0 ? 1.0f : 0.0f, true);
+                for (int i = 0; i < block && found < 0; ++i)
+                    if (std::abs (data[(size_t) i]) > 0.2f)
+                        found = b * block + i;
+            }
+            for (int b = 0; b < 8; ++b)
+                step (0.0f, true);
+            return found;
+        };
+
+        for (int b = 0; b < 12; ++b)
+            step (0.0f, true);
+        const int before = samplesToTheImpulse();
+        CHECK (before >= 0);
+
+        for (int again = 0; again < 2; ++again)
+        {
+            for (int b = 0; b < c.heldBlocks; ++b)
+                step (0.0f, false);
+            for (int b = 0; b < 12; ++b)
+                step (0.0f, true);
+            const int after = samplesToTheImpulse();
+            if (after != before)
+                std::cout << "  block " << block << ", held up for " << c.heldBlocks << ": "
+                          << (after - before) / 48.0 << " ms late" << std::endl;
+            CHECK (after == before);
+        }
+        feed.stopThread (1000);
+        engine.stopProcessing();
+    }
 }
 
 /** Size is the length of the delay lines. It did nothing until something else
@@ -16977,6 +17159,8 @@ int main()
         testGpuIrKeepsItsTailWhileReloading();
         testLevelDetectorsStartAfresh();
         testReverbFeedCatchesUp();
+        testGpuReverbAtLargeDeviceBlocks();
+        testReverbIsOnTimeAfterAHoldUp();
         testFdnSizeTakesEffect();
         testReverbReturnProcessorMatrixStride();
         testReverbReturnProcessorAccumulatesOntoDirect();
@@ -16992,6 +17176,7 @@ int main()
         testDelayTargetSmootherDeterminism();
         testDelayTargetSmootherStepAfterRest();
         testRenderersPlayAtSmallBlocks();
+        testOutputBufferPlaysShortDelaysNow();
         testRtSnapshot();
         testRtTripleBuffer();
         testOnePoleSmoother();

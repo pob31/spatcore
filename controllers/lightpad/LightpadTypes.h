@@ -76,7 +76,7 @@ inline juce::String getZoneDisplayName (int zoneId, const bool split[3])
     auto info = decodeZoneId (zoneId);
     juce::String padName = "Pad " + juce::String (info.padIndex + 1);
 
-    if (split[info.padIndex])
+    if (juce::isPositiveAndBelow (info.padIndex, 3) && split[info.padIndex])
     {
         static const char* romanNumerals[] = { "I", "II", "III", "IV" };
         return padName + juce::String::charToString (L'\u00B7') + " " + romanNumerals[info.quadrant];

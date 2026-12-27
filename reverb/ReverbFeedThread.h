@@ -340,6 +340,8 @@ private:
 
         const int pushSamples = numSamples / reverbSRRatio;
         const int silentBlocks = juce::jmin(blocksLost, 16);   // half the engine's ring
+        for (int revIdx = 0; revIdx < numNodes; ++revIdx)      // the rest will never come
+            reverbEngine->noteLostInput(revIdx, (blocksLost - silentBlocks) * pushSamples);
         inputBlocks.clear();
         downsampleBuffer.clear();
         for (int b = 0; b < silentBlocks; ++b)
