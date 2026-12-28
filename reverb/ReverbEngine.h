@@ -23,6 +23,7 @@
 #include <mutex>
 #include <numeric>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace spatcore::reverb {
@@ -54,6 +55,8 @@ public:
     ~ReverbEngine() override
     {
         stopThread (1000);
+        if (retiring.joinable())
+            retiring.join();
     }
 
     /** Optional audio workgroup, joined by the reverb thread and its fork-join pool.
@@ -95,7 +98,8 @@ public:
             nodeInputBuffers.back()->setSize (ringSize);
 
             nodeOutputBuffers.push_back (std::make_unique<LockFreeRingBuffer>());
-            nodeOutputBuffers.back()->setSize (ringSize);
+            // All that a full input ring gives at once, on top of what is there
+            nodeOutputBuffers.back()->setSize (2 * ringSize);
         }
 
         nodeTiming = std::vector<NodeTiming> (static_cast<size_t> (juce::jmax (0, numNodes)));
@@ -196,11 +200,24 @@ public:
     {
         if (nodeIndex >= 0 && nodeIndex < (int) nodeInputBuffers.size())
         {
-            const int refused = numSamples - nodeInputBuffers[nodeIndex]->write (data, numSamples);
-            if (refused > 0)
-                noteLostInput (nodeIndex, refused);
+            // The whole block or none of it. A part would leave the ring out of
+            // step with the engine's blocks: some samples would always wait for
+            // the next push, and the cushion is not worked out for those.
+            if (hasRoomFor (numSamples, nodeIndex))
+                nodeInputBuffers[nodeIndex]->write (data, numSamples);
+            else
+                noteLostInput (nodeIndex, numSamples);
         }
         notify();  // Wake reverb worker thread immediately (immune to timer coalescing)
+    }
+
+    /** Whether every node can take a block. For a thread that pushes to all of
+        them, and asks once: the engine empties the rings one after the other,
+        node 0 first, so while they are full some could take a block that others
+        refused, and those nodes would stay a block behind. */
+    bool hasRoomForAll (int numSamples) const
+    {
+        return nodeInputBuffers.empty() || hasRoomFor (numSamples, (int) nodeInputBuffers.size() - 1);
     }
 
     /** Input that will never be pushed: that much less output is still to come.
@@ -298,7 +315,7 @@ public:
     void setAlgorithm (std::unique_ptr<ReverbAlgorithm> newAlgorithm)
     {
         juce::SpinLock::ScopedLockType lock (algorithmLock);
-        algorithm = std::move (newAlgorithm);
+        std::swap (algorithm, newAlgorithm);        // the old one goes after the lock
 
         if (algorithm && sampleRate > 0)
         {
@@ -575,6 +592,11 @@ public:
     }
 
 private:
+    bool hasRoomFor (int numSamples, int nodeIndex) const
+    {
+        return nodeInputBuffers[static_cast<size_t> (nodeIndex)]->getAvailableSpace() >= numSamples;
+    }
+
     void setPendingIR (juce::AudioBuffer<float>&& buffer, const juce::File& file, double fileSR)
     {
         // Store the IR for the engine thread to pick up during fade. The
@@ -594,18 +616,14 @@ private:
     }
 
 public:
-    /** Set IR parameters (trim, length). Only effective for IR algorithm.
-        Values are retained so rebuilt instances (backend switches) get them
-        re-applied without a UI re-push. */
+    /** Set IR parameters (trim, length). Only effective for IR algorithm, once
+        they have rested: see applyIrParameters. Values are retained so rebuilt
+        instances (backend switches) get them re-applied without a UI re-push. */
     void setIRParameters (float trimMs, float lengthSec)
     {
         lastIRTrimMs.store (trimMs, std::memory_order_relaxed);
         lastIRLengthSec.store (lengthSec, std::memory_order_relaxed);
         haveIRParams.store (true, std::memory_order_release);
-
-        juce::SpinLock::ScopedLockType lock (algorithmLock);
-        if (auto* ir = dynamic_cast<ReverbIRAlgorithmBase*> (algorithm.get()))
-            ir->setIRParameters (trimMs, lengthSec);
     }
 
     /** Set pre-processor parameters (per-node EQ + global compressor). */
@@ -676,6 +694,8 @@ private:
         // reverb worker group ends up in the same workgroup.
         juce::WorkgroupToken wgToken;
         uint32_t wgSeenGeneration = 0;
+
+        applyIrParameters (static_cast<int> (sampleRate));      // changed while stopped
 
         while (! threadShouldExit())
         {
@@ -788,6 +808,7 @@ private:
         }
 
         rebuildFdnForItsSize (numSamples);
+        applyIrParameters (numSamples);
 
         // Apply pending pre/post processor parameter changes
         if (preParamsChanged.load (std::memory_order_acquire))
@@ -962,6 +983,38 @@ private:
         fdnBackendChangeRequested.store (true, std::memory_order_release);
         int none = FadeNone;
         fadeState.compare_exchange_strong (none, FadingOut, std::memory_order_acq_rel);
+    }
+
+    /** Engine thread. A new trim or length loads the whole IR again, for every
+        node: once the values have rested, not at each step of a slider. */
+    void applyIrParameters (int numSamples)
+    {
+        if (! haveIRParams.load (std::memory_order_acquire))
+            return;
+
+        const std::pair<float, float> wanted { lastIRTrimMs.load (std::memory_order_relaxed),
+                                               lastIRLengthSec.load (std::memory_order_relaxed) };
+        if (currentAlgorithmType != IR || wanted == irParamsApplied)    // installAlgorithm() takes the newest
+        {
+            irParamsRested = 0;
+            return;
+        }
+
+        if (wanted != irParamsSeen)
+        {
+            irParamsSeen = wanted;
+            irParamsRested = 0;
+        }
+
+        irParamsRested += numSamples;
+        if (irParamsRested < static_cast<int> (sampleRate * 0.25))
+            return;
+
+        irParamsRested = 0;
+        irParamsApplied = wanted;
+        const juce::SpinLock::ScopedLockType lock (algorithmLock);
+        if (auto* ir = dynamic_cast<ReverbIRAlgorithmBase*> (algorithm.get()))
+            ir->setIRParameters (wanted.first, wanted.second);
     }
 
 #if WFS_GPU_NATIVE
@@ -1294,8 +1347,11 @@ private:
         if (auto* ir = dynamic_cast<ReverbIRAlgorithmBase*> (newAlgo.get()))
         {
             if (haveIRParams.load (std::memory_order_acquire))
-                ir->setIRParameters (lastIRTrimMs.load (std::memory_order_relaxed),
-                                     lastIRLengthSec.load (std::memory_order_relaxed));
+            {
+                irParamsApplied = { lastIRTrimMs.load (std::memory_order_relaxed),
+                                    lastIRLengthSec.load (std::memory_order_relaxed) };
+                ir->setIRParameters (irParamsApplied.first, irParamsApplied.second);
+            }
 
             // Reload the retained IR (copy — the original stays retained for
             // the next rebuild).
@@ -1314,9 +1370,26 @@ private:
 
         {
             juce::SpinLock::ScopedLockType lock (algorithmLock);
-            algorithm = std::move (newAlgo);
+            std::swap (algorithm, newAlgo);
             attachIRDiagnostics();
         }
+        retire (std::move (newAlgo));
+    }
+
+    /** Takes an algorithm that is out of use apart, not under the lock. The CPU IR
+        waits for the loading thread of every node, up to 10 ms for each, or as
+        long as an IR takes that is being loaded: not on the engine's thread,
+        whose input would overflow meanwhile. */
+    void retire (std::unique_ptr<ReverbAlgorithm> old)
+    {
+        if (dynamic_cast<IRAlgorithm*> (old.get()) == nullptr)
+            return;
+        retiring = std::thread ([gone = std::move (old), before = std::move (retiring)]() mutable
+        {
+            if (before.joinable())
+                before.join();
+            gone.reset();
+        });
     }
 
     void attachIRDiagnostics()
@@ -1368,12 +1441,18 @@ private:
     // Active algorithm (nullptr = silence pass-through)
     std::unique_ptr<ReverbAlgorithm> algorithm;
     juce::SpinLock algorithmLock;
+    std::thread retiring;           // see retire()
     int currentAlgorithmType = -1;  // -1 = none set yet
 
     // Engine thread: see rebuildFdnForItsSize.
     float installedFdnSize = 1.0f;
     float fdnSizeSeen = 1.0f;
     int fdnSizeSettled = 0;
+
+    // Engine thread: see applyIrParameters. Trim in ms, length in seconds; none yet
+    std::pair<float, float> irParamsApplied { -1.0f, -1.0f };
+    std::pair<float, float> irParamsSeen { -1.0f, -1.0f };
+    int irParamsRested = 0;
 
     // Thread-safe parameter passing
     AlgorithmParameters pendingParams;

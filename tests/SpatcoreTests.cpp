@@ -6190,6 +6190,130 @@ static void testIrReverbIsSilentUntilItsIrIsLoaded()
     CHECK (peakOf (ir, 4) == 0.0f);
 }
 
+/** Each convolver writes to its loading queue while it processes, and the nodes
+    process on several threads: with one queue for all of them, new IRs arriving
+    broke the heap within seconds. The IRs must also still arrive, the last one
+    asked for in the end. */
+static void testIrReverbTakesNewIrsWhileItsNodesRunInParallel()
+{
+    using namespace spatcore::reverb;
+
+    constexpr int nodes = 8, block = 512;
+    AudioParallelFor pool;
+    pool.prepare (7);
+
+    IRAlgorithm ir;
+    ir.prepare (48000.0, block, nodes);
+    ir.setParallelFor (&pool);
+
+    // Nothing but a click at 1 s: heard only while the length reaches it
+    juce::AudioBuffer<float> response (1, 2 * 48000);
+    response.clear();
+    response.setSample (0, 48000, 1.0f);
+    ir.setIRParameters (0.0f, 1.5f);
+    ir.loadIRFromBuffer (juce::File(), std::move (response), 48000.0);
+
+    juce::AudioBuffer<float> in (nodes, block), out (nodes, block);
+    for (int n = 0; n < nodes; ++n)
+        for (int i = 0; i < block; ++i)
+            in.setSample (n, i, 0.1f);
+
+    const auto until = juce::Time::getMillisecondCounter() + 4000;
+    for (int b = 0; juce::Time::getMillisecondCounter() < until; ++b)
+    {
+        if (b % 8 == 0)
+            ir.setIRParameters (0.0f, 1.1f + 0.0005f * static_cast<float> (b % 800));
+        ir.processBlock (in, out, block);
+    }
+
+    const auto everyNodeSounds = [&]
+    {
+        for (int n = 0; n < nodes; ++n)
+            if (out.getMagnitude (n, 0, block) < 0.001f)
+                return false;
+        return true;
+    };
+    const auto settles = [&] (float seconds, bool sounds)
+    {
+        ir.setIRParameters (0.0f, seconds);
+        for (int wait = 0; wait < 300; ++wait)
+        {
+            juce::Thread::sleep (5);
+            for (int b = 0; b < 4; ++b)
+                ir.processBlock (in, out, block);
+            if (wait > 20 && (sounds ? everyNodeSounds() : out.getMagnitude (0, block) == 0.0f))
+                return true;
+        }
+        return false;
+    };
+    CHECK (settles (0.5f, false));
+    CHECK (settles (1.5f, true));
+}
+
+/** A new trim or length loads the IR again for every node. Once the value has
+    rested, not at each step of a slider; and at once when it was changed while
+    the engine stood still. */
+static void testIrLengthIsAppliedOnceItRests()
+{
+    using namespace spatcore::reverb;
+    struct CountingIr : ReverbIRAlgorithmBase
+    {
+        void prepare (double, int, int) override {}
+        void reset() override {}
+        void processBlock (const juce::AudioBuffer<float>&, juce::AudioBuffer<float>&, int) override {}
+        void setParameters (const AlgorithmParameters&) override {}
+        void updateGeometry (const std::vector<NodePosition>&) override {}
+        void loadIRFromBuffer (const juce::File&, juce::AudioBuffer<float>&&, double) override {}
+        void setIRParameters (float, float lengthSec) override { ++calls; length = lengthSec; }
+        const juce::File& getCurrentIRFile() const override { return file; }
+        float getIRFileDuration() const override { return 0.0f; }
+        std::atomic<int> calls { 0 };
+        std::atomic<float> length { 0.0f };
+        juce::File file;
+    };
+
+    constexpr int block = 512;
+    ReverbEngine engine;
+    engine.prepareToPlay (48000.0, block, 1);
+    engine.setAlgorithmType (ReverbEngine::IR);
+    engine.startProcessing();
+
+    std::vector<float> data ((size_t) block);
+    const auto run = [&] (int blocks)
+    {
+        for (int b = 0; b < blocks; ++b)
+        {
+            std::fill (data.begin(), data.end(), 0.0f);
+            engine.pushNodeInput (0, data.data(), block);
+            juce::Thread::sleep (3);
+            engine.pullNodeOutput (0, data.data(), block);
+        }
+    };
+    run (20);       // the engine puts its own IR algorithm in; ours takes its place
+
+    auto owned = std::make_unique<CountingIr>();
+    auto& ir = *owned;
+    engine.setAlgorithm (std::move (owned));
+
+    for (int i = 0; i < 20; ++i)
+    {
+        engine.setIRParameters (0.0f, 1.0f + 0.1f * static_cast<float> (i));
+        run (3);
+    }
+    CHECK (ir.calls == 0);
+    run (40);
+    CHECK (ir.calls == 1);
+    CHECK (std::abs (ir.length - 2.9f) < 0.001f);
+
+    engine.stopProcessing();
+    engine.setIRParameters (0.0f, 4.0f);
+    engine.startProcessing();
+    run (3);
+    CHECK (ir.calls == 2);
+    CHECK (std::abs (ir.length - 4.0f) < 0.001f);
+    engine.stopProcessing();
+}
+
 static void testReverbEngineResetForgetsTheTail()
 {
     using namespace spatcore::reverb;
@@ -6541,6 +6665,83 @@ static void testReverbIsOnTimeAfterAHoldUp()
             CHECK (after == before);
         }
         feed.stopThread (1000);
+        engine.stopProcessing();
+    }
+}
+
+/** The engine itself held up, for longer than its input ring lasts: a GPU reverb
+    being built, most likely. Part of a block went into the ring that was full,
+    and from then on every pull that came before the engine's answer had a hole
+    in it, until the next start. */
+static void testReverbHasNoHolesAfterTheEngineWasHeldUp()
+{
+    using namespace spatcore::reverb;
+    struct Held : PassThroughReverb
+    {
+        void processBlock (const juce::AudioBuffer<float>& in, juce::AudioBuffer<float>& out, int numSamples) override
+        {
+            while (hold.load())
+                juce::Thread::sleep (1);
+            PassThroughReverb::processBlock (in, out, numSamples);
+        }
+        std::atomic<bool> hold { false };
+    };
+
+    for (const int block : { 64, 256, 480, 512, 1024, 1536, 2048, 4096 })
+    {
+        constexpr int nodes = 5;        // the engine empties their rings one after the other
+        ReverbEngine engine;
+        engine.prepareToPlay (48000.0, block, nodes);
+        auto owned = std::make_unique<Held>();
+        auto& algorithm = *owned;
+        engine.setAlgorithm (std::move (owned));
+        engine.startProcessing();
+
+        std::vector<float> data ((size_t) block);
+        std::vector<float> heard ((size_t) block);
+        const auto step = [&]           // all or none, as the feed pushes them
+        {
+            std::fill (data.begin(), data.end(), 0.5f);
+            const bool hasRoom = engine.hasRoomForAll (block);
+            for (int n = 0; n < nodes; ++n)
+                if (hasRoom)
+                    engine.pushNodeInput (n, data.data(), block);
+                else
+                    engine.noteLostInput (n, block);
+            for (int n = 0; n < nodes; ++n)
+            {
+                engine.pullNodeOutput (n, heard.data(), block);
+                for (int i = 0; i < block; ++i)
+                    if (std::abs (heard[(size_t) i] - 0.5f) > 0.01f)
+                        data[(size_t) i] = 0.0f;        // a hole in any of them
+            }
+        };
+        const auto silentIn = [&] (int blocks)
+        {
+            int silent = 0;
+            for (int b = 0; b < blocks; ++b)
+            {
+                step();
+                for (auto v : data)
+                    if (std::abs (v - 0.5f) > 0.01f)
+                        ++silent;
+                juce::Thread::sleep (3);
+            }
+            return silent;
+        };
+
+        silentIn (30);
+        algorithm.hold = true;
+        const int held = 40 * juce::jmax (block, 256) / block;      // the ring lasts 32 of the larger one
+        for (int b = 0; b < held; ++b)
+            step();
+        algorithm.hold = false;
+        juce::Thread::sleep (50);
+        silentIn (30);
+        const int silent = silentIn (100);
+        if (silent != 0)
+            std::cout << "  block " << block << ": " << silent << " silent samples after the hold-up" << std::endl;
+        CHECK (silent == 0);
         engine.stopProcessing();
     }
 }
@@ -17152,6 +17353,8 @@ int main()
         testAcousticTapFastPathMatchesGeneral();
         testAcousticTapFadesLevelChanges();
         testIrReverbIsSilentUntilItsIrIsLoaded();
+        testIrReverbTakesNewIrsWhileItsNodesRunInParallel();
+        testIrLengthIsAppliedOnceItRests();
         testReverbEngineUnloadsItsIr();
         testReverbEngineResetForgetsTheTail();
         testLateWorkersComeBackInStep();
@@ -17161,6 +17364,7 @@ int main()
         testReverbFeedCatchesUp();
         testGpuReverbAtLargeDeviceBlocks();
         testReverbIsOnTimeAfterAHoldUp();
+        testReverbHasNoHolesAfterTheEngineWasHeldUp();
         testFdnSizeTakesEffect();
         testReverbReturnProcessorMatrixStride();
         testReverbReturnProcessorAccumulatesOntoDirect();

@@ -242,6 +242,7 @@ private:
             sendMatrix.writeInputs(inputBlocks, numSamples);
 
             int pushSamples = numSamples / reverbSRRatio;
+            const bool hasRoom = reverbEngine->hasRoomForAll(pushSamples);
 
             if (isMuted.load(std::memory_order_relaxed))
             {
@@ -249,7 +250,7 @@ private:
                 for (int revIdx = 0; revIdx < numRevsSnap; ++revIdx)
                 {
                     downsampleBuffer.clear(revIdx, 0, pushSamples);
-                    reverbEngine->pushNodeInput(revIdx, downsampleBuffer.getReadPointer(revIdx), pushSamples);
+                    pushOrLose(hasRoom, revIdx, downsampleBuffer.getReadPointer(revIdx), pushSamples);
                 }
             }
             else
@@ -285,11 +286,11 @@ private:
                                 sum += feedData[i * reverbSRRatio + j];
                             dsData[i] = sum * invRatio;
                         }
-                        reverbEngine->pushNodeInput(revIdx, dsData, pushSamples);
+                        pushOrLose(hasRoom, revIdx, dsData, pushSamples);
                     }
                     else
                     {
-                        reverbEngine->pushNodeInput(revIdx, feedData, numSamples);
+                        pushOrLose(hasRoom, revIdx, feedData, numSamples);
                     }
                 }
             }
@@ -348,9 +349,19 @@ private:
         {
             sendMatrix.writeInputs(inputBlocks, numSamples);
             sendMatrix.advance(numSamples);
+            const bool hasRoom = reverbEngine->hasRoomForAll(pushSamples);
             for (int revIdx = 0; revIdx < numNodes; ++revIdx)
-                reverbEngine->pushNodeInput(revIdx, downsampleBuffer.getReadPointer(revIdx), pushSamples);
+                pushOrLose(hasRoom, revIdx, downsampleBuffer.getReadPointer(revIdx), pushSamples);
         }
+    }
+
+    /** All the nodes of a block or none of them: see hasRoomForAll(). */
+    void pushOrLose(bool hasRoom, int node, const float* data, int numSamples)
+    {
+        if (hasRoom)
+            reverbEngine->pushNodeInput(node, data, numSamples);
+        else
+            reverbEngine->noteLostInput(node, numSamples);
     }
 
     std::vector<SharedInputRingBuffer*> inputBuffers;
