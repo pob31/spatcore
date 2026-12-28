@@ -67,6 +67,10 @@ struct ChangeSubWrite
     Phase 5's undo system reads the buffer back. */
 struct ChangeRecord
 {
+    /** Tells a record from all others, also from one of the same millisecond.
+        Given when it is filed. */
+    juce::int64 serial = 0;
+
     juce::Time timestamp;
     juce::String toolName;
     juce::var arguments;                       // JSON object the AI passed in

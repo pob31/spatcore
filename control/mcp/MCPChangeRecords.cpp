@@ -1,4 +1,5 @@
 #include "MCPChangeRecords.h"
+#include <atomic>
 
 namespace spatcore::control::mcp
 {
@@ -10,6 +11,10 @@ MCPChangeRecordBuffer::MCPChangeRecordBuffer (int capacity)
 
 void MCPChangeRecordBuffer::push (ChangeRecord record)
 {
+    static std::atomic<juce::int64> lastSerial { 0 };
+    if (record.serial == 0)
+        record.serial = ++lastSerial;
+
     const juce::ScopedLock sl (lock);
 
     if (static_cast<int> (records.size()) >= cap)
