@@ -103,6 +103,7 @@ public:
         }
 
         nodeTiming = std::vector<NodeTiming> (static_cast<size_t> (juce::jmax (0, numNodes)));
+        extraCushion.store (0, std::memory_order_relaxed);      // another block size: to be found out again
         writeOutputCushion();
 
         // Working buffers for internal processing
@@ -220,6 +221,14 @@ public:
         return nodeInputBuffers.empty() || hasRoomFor (numSamples, (int) nodeInputBuffers.size() - 1);
     }
 
+    /** How much later than at its start the reverb may play, in ms, because blocks
+        kept arriving late (noteLateBlock): 0, or one device block. A node plays
+        later by what it was late by, up to this. Until the next prepareToPlay(). */
+    double getExtraDelayMs() const noexcept
+    {
+        return sampleRate > 0.0 ? 1000.0 * extraCushion.load (std::memory_order_relaxed) / sampleRate : 0.0;
+    }
+
     /** Input that will never be pushed: that much less output is still to come.
         From the thread that pushes. */
     void noteLostInput (int nodeIndex, int numSamples)
@@ -236,6 +245,10 @@ public:
         was held up has made up for it. It is skipped as soon as there is more
         than the cushion holds, or the reverb would stay that much later until
         the next start.
+
+        Unless blocks keep arriving just too late (noteLateBlock): each one is a
+        hole, and the reverb then plays one device block later instead, by keeping
+        that much of what arrived late.
         @param nodeIndex    Reverb node index (0-based)
         @param dest         Destination buffer
         @param numSamples   Number of samples
@@ -251,11 +264,30 @@ public:
         auto& ring = *nodeOutputBuffers[static_cast<size_t> (nodeIndex)];
         auto& timing = nodeTiming[static_cast<size_t> (nodeIndex)];
         timing.late = juce::jmax (0, timing.late - timing.lostInput.exchange (0, std::memory_order_relaxed));
+        const int ready = ring.getAvailableData();
+
+        // The engine at work of its own, or just done with it: what is late then says
+        // nothing about the machine
+        if (const auto work = ownWork.load (std::memory_order_relaxed); work != timing.ownWorkSeen || (work & 1) != 0)
+        {
+            timing.ownWorkSeen = work;
+            timing.settledAt = timing.pulled + static_cast<juce::int64> (kSettleSeconds * sampleRate);
+        }
+
+        // A hole that is over, now that it is known how long it was
+        if (timing.silentPulls > 0 && ready >= numSamples)
+            noteLateBlock (timing, numSamples);
+
+        if (const int keep = juce::jmin (timing.late, extraCushion.load (std::memory_order_relaxed) - timing.kept); keep > 0)
+        {
+            timing.late -= keep;
+            timing.kept += keep;
+        }
 
         // Never into the cushion: were `late` ever counted too high, every pull
         // after this one would come up short.
-        const int ready = ring.getAvailableData();
-        const int surplus = ready + nodeInputBuffers[static_cast<size_t> (nodeIndex)]->getAvailableData() - cushionLength;
+        const int surplus = ready + nodeInputBuffers[static_cast<size_t> (nodeIndex)]->getAvailableData()
+                            - cushionLength - timing.kept;
         const int skip = juce::jmax (0, juce::jmin (timing.late, ready - numSamples, surplus));
         timing.late -= skip;
 
@@ -278,7 +310,9 @@ public:
             dest[i] = dest[i] * in + (i < kept ? skipped[i] * (1.0f - in) : 0.0f);
         }
 
+        timing.pulled += numSamples;
         timing.wasSilent = samplesRead < numSamples;
+        timing.silentPulls = timing.wasSilent ? timing.silentPulls + 1 : 0;
         if (timing.wasSilent)
         {
             juce::FloatVectorOperations::clear (dest + samplesRead, numSamples - samplesRead);
@@ -314,6 +348,7 @@ public:
     /** Set the active algorithm instance. Ownership is transferred. */
     void setAlgorithm (std::unique_ptr<ReverbAlgorithm> newAlgorithm)
     {
+        const OwnWork work (*this);
         juce::SpinLock::ScopedLockType lock (algorithmLock);
         std::swap (algorithm, newAlgorithm);        // the old one goes after the lock
 
@@ -1012,6 +1047,7 @@ private:
 
         irParamsRested = 0;
         irParamsApplied = wanted;
+        const OwnWork work (*this);
         const juce::SpinLock::ScopedLockType lock (algorithmLock);
         if (auto* ir = dynamic_cast<ReverbIRAlgorithmBase*> (algorithm.get()))
             ir->setIRParameters (wanted.first, wanted.second);
@@ -1295,11 +1331,18 @@ private:
         division from flooring to 0 at large blocks. */
     void writeOutputCushion()
     {
+        // The block the reverb allowed itself stays over a stop and a start: the
+        // machine is the same one
+        const int extra = extraCushion.load (std::memory_order_relaxed);
         for (auto& timing : nodeTiming)      // in place: the feed thread may be pushing
         {
             timing.lostInput.store (0, std::memory_order_relaxed);
             timing.late = 0;
             timing.wasSilent = false;
+            timing.kept = extra;
+            timing.silentPulls = timing.lateBlocks = 0;
+            timing.pulled = timing.firstLateAt = timing.settledAt = 0;
+            timing.ownWorkSeen = ownWork.load (std::memory_order_relaxed);
         }
         std::vector<float> silence (static_cast<size_t> (internalBlockSize), 0.0f);
         const int cushionSamples = juce::jmax (internalBlockSize, static_cast<int> (sampleRate * 0.016));
@@ -1310,7 +1353,7 @@ private:
                                               (onePull + internalBlockSize - 1) / internalBlockSize);
         cushionLength = prefillBlocks * internalBlockSize;
         for (auto& buf : nodeOutputBuffers)
-            for (int b = 0; b < prefillBlocks; ++b)
+            for (int b = 0; b < prefillBlocks + extra / internalBlockSize; ++b)
                 buf->write (silence.data(), internalBlockSize);
     }
 
@@ -1319,6 +1362,7 @@ private:
         so rebuilt instances need no UI re-push. Runs at fade silence. */
     void installAlgorithm (int type)
     {
+        const OwnWork work (*this);
         std::unique_ptr<ReverbAlgorithm> newAlgo;
         switch (type)
         {
@@ -1429,10 +1473,72 @@ private:
         std::atomic<int> lostInput { 0 };   // reported by the thread that pushes, taken by the audio thread
         int late = 0;                       // audio thread: played as silence, and still to arrive
         bool wasSilent = false;             // audio thread: the last pull ended in silence
+
+        // Audio thread: see noteLateBlock()
+        int kept = 0;                       // of what arrived late, not skipped: it plays that much later
+        int silentPulls = 0;                // in a row, up to now
+        int lateBlocks = 0;                 // short holes since firstLateAt
+        juce::int64 pulled = 0, firstLateAt = 0, settledAt = 0;     // in samples pulled since the start
+        juce::uint32 ownWorkSeen = 0;
     };
     std::vector<NodeTiming> nodeTiming;
     static constexpr int kSkipFadeSamples = 64;
     int cushionLength = 0;
+
+    /** Audio thread, when a hole is over. A block that comes just too late leaves
+        a hole, and is skipped to be on time again: right for one that is late
+        once. Where they keep coming late - the third within a minute - the reverb
+        plays one device block later from then on, which is that much more time
+        for the next ones, and costs a healthy machine nothing. A long silence is no
+        late block: something held the engine up, and what follows it while everybody
+        catches up does not count either. Nor does what is late while the engine
+        builds another algorithm or loads an IR (OwnWork).
+
+        Each node keeps what it was late by, so one that was not late when the
+        others were plays that much earlier than they do until its next hole. */
+    void noteLateBlock (NodeTiming& timing, int numSamples)
+    {
+        const auto seconds = [this] (double s) { return static_cast<juce::int64> (s * sampleRate); };
+
+        // One late answer is a device block missing: several pulls of a small one
+        if (timing.silentPulls > juce::jmax (kPullsOfALateBlock, oneLatePull() / juce::jmax (1, numSamples)))
+        {
+            timing.lateBlocks = 0;
+            timing.settledAt = timing.pulled + seconds (kSettleSeconds);
+            return;
+        }
+        if (timing.pulled < timing.settledAt)
+            return;
+
+        if (timing.lateBlocks == 0 || timing.pulled - timing.firstLateAt > seconds (60.0))
+        {
+            timing.lateBlocks = 0;
+            timing.firstLateAt = timing.pulled;
+        }
+        if (++timing.lateBlocks >= kLateBlocksToAllowOne)
+            extraCushion.store (oneLatePull(), std::memory_order_relaxed);          // one, and no more
+    }
+    static constexpr int kPullsOfALateBlock = 2, kLateBlocksToAllowOne = 3;
+    static constexpr double kSettleSeconds = 3.0;
+
+    /** Around what holds the engine up by its own doing, on whichever thread: odd
+        while it lasts. */
+    struct OwnWork
+    {
+        explicit OwnWork (ReverbEngine& e) : engine (e) { engine.ownWork.fetch_add (1, std::memory_order_relaxed); }
+        ~OwnWork()                                      { engine.ownWork.fetch_add (1, std::memory_order_relaxed); }
+        ReverbEngine& engine;
+    };
+    std::atomic<juce::uint32> ownWork { 0 };
+
+    /** What a late answer of the engine leaves missing: a device block, in whole
+        blocks of the engine's. */
+    int oneLatePull() const noexcept
+    {
+        const int blocks = (juce::jmax (currentBlockSize, internalBlockSize) + internalBlockSize - 1) / internalBlockSize;
+        return blocks * internalBlockSize;
+    }
+    std::atomic<int> extraCushion { 0 };    // samples; written by the audio thread, and with the engine stopped
 
     // Working buffers (numNodes channels x internalBlockSize samples)
     juce::AudioBuffer<float> nodeInputBlock;

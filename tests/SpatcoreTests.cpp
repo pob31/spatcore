@@ -6605,6 +6605,9 @@ static void testReverbIsOnTimeAfterAHoldUp()
     using namespace spatcore::reverb;
 
     struct Case { int block, heldBlocks; };
+    // Each case twice, on an engine of its own: where blocks keep coming late on
+    // one engine, it is meant to play later
+    for (int round = 0; round < 2; ++round)
     for (const auto& c : { Case { 512, 1 }, { 512, 3 }, { 512, 20 }, { 256, 4 }, { 256, 40 }, { 64, 30 }, { 2048, 2 } })
     {
         const int block = c.block;
@@ -6652,7 +6655,6 @@ static void testReverbIsOnTimeAfterAHoldUp()
         const int before = samplesToTheImpulse();
         CHECK (before >= 0);
 
-        for (int again = 0; again < 2; ++again)
         {
             for (int b = 0; b < c.heldBlocks; ++b)
                 step (0.0f, false);
@@ -6743,6 +6745,192 @@ static void testReverbHasNoHolesAfterTheEngineWasHeldUp()
             std::cout << "  block " << block << ": " << silent << " silent samples after the hold-up" << std::endl;
         CHECK (silent == 0);
         engine.stopProcessing();
+    }
+}
+
+/** A block that is late once leaves one hole, and the reverb is on time again.
+    Where they keep coming late, it plays one device block later and has no more
+    holes: each of them was one, for as long as the show lasted. */
+static void testReverbAllowsItselfABlockWhereBlocksKeepComingLate()
+{
+    using namespace spatcore::reverb;
+    struct Held : PassThroughReverb
+    {
+        void processBlock (const juce::AudioBuffer<float>& in, juce::AudioBuffer<float>& out, int numSamples) override
+        {
+            while (hold.load())
+                juce::Thread::sleep (1);
+            PassThroughReverb::processBlock (in, out, numSamples);
+            ++processed;
+        }
+        std::atomic<bool> hold { false };
+        std::atomic<int> processed { 0 };
+    };
+
+    /** An engine stepped block by block, each step waiting for the engine's
+        answer: only what a case holds up on purpose is late. */
+    struct Rig
+    {
+        explicit Rig (int deviceBlock) : block (deviceBlock), data ((size_t) deviceBlock), heard ((size_t) deviceBlock)
+        {
+            engine.prepareToPlay (48000.0, block, nodes);
+            newAlgorithm();
+            engine.startProcessing();
+            settle (3 * 48000 / block + 12);    // a new algorithm: nothing counts for three seconds
+        }
+        ~Rig() { held->hold = false; engine.stopProcessing(); }
+
+        void newAlgorithm()
+        {
+            auto owned = std::make_unique<Held>();
+            held = owned.get();
+            engine.setAlgorithm (std::move (owned));
+            pushedBefore = pushed;
+        }
+
+        void waitForTheEngine()
+        {
+            const int wanted = (pushed - pushedBefore) / juce::jlimit (256, 1024, block);
+            for (int ms = 0; held->processed < wanted && ms < 1000; ++ms)
+                juce::Thread::sleep (1);
+            juce::Thread::sleep (1);        // its output into the rings
+        }
+
+        bool step (float first = 0.5f)      // true when all of it came back whole
+        {
+            std::fill (data.begin(), data.end(), 0.5f);
+            data[0] = first;
+            for (int n = 0; n < nodes; ++n)
+                engine.pushNodeInput (n, data.data(), block);
+            pushed += block;
+            if (! held->hold)
+                waitForTheEngine();
+            bool whole = true;
+            for (int n = 0; n < nodes; ++n)
+            {
+                engine.pullNodeOutput (n, heard.data(), block);
+                for (int i = 1; i < block; ++i)
+                    whole = whole && heard[(size_t) i] > 0.4f;
+            }
+            return whole;
+        }
+
+        void settle (int steps = 12) { for (int b = 0; b < steps; ++b) step(); }
+
+        int delay()                         // in samples, of a mark through the engine
+        {
+            settle();
+            int found = -1;
+            for (int b = 0; b < 40 && found < 0; ++b)
+            {
+                step (b == 0 ? 1.0f : 0.5f);
+                for (int i = 0; i < block && found < 0; ++i)
+                    if (heard[(size_t) i] > 0.9f)
+                        found = b * block + i;
+            }
+            settle();
+            return found;
+        }
+
+        int late (int pulls)                // the engine held for so many pulls; how many of them had a hole
+        {
+            settle();
+            held->hold = true;
+            int holes = 0;
+            for (int b = 0; b < pulls; ++b)
+                holes += step() ? 0 : 1;
+            held->hold = false;
+            waitForTheEngine();
+            settle();
+            return holes;
+        }
+
+        int pullsUntilAHole()               // and that hole is one late block
+        {
+            int pulls = 1;
+            while (pulls < 12 && late (pulls) == 0)
+                ++pulls;
+            return pulls;
+        }
+
+        enum { nodes = 2 };
+        const int block;
+        ReverbEngine engine;
+        Held* held = nullptr;
+        int pushed = 0, pushedBefore = 0;
+        std::vector<float> data, heard;
+    };
+
+    for (const int block : { 256, 512, 1024, 2048 })
+    {
+        const int allowed = block;      // one device block; these are all whole blocks of the engine's
+        Rig rig (block);
+        const int before = rig.delay();
+        const int untilTheHole = rig.pullsUntilAHole();
+        CHECK (untilTheHole < 12);
+        CHECK (rig.delay() == before && rig.engine.getExtraDelayMs() == 0.0);       // late once: on time again
+        CHECK (rig.late (untilTheHole) == 1);
+        CHECK (rig.delay() == before && rig.engine.getExtraDelayMs() == 0.0);       // twice
+        CHECK (rig.late (untilTheHole) == 1);                                       // three times within a minute
+        CHECK (std::abs (rig.engine.getExtraDelayMs() - 1000.0 * allowed / 48000.0) < 0.01);
+        const int after = rig.delay();
+        if (after != before + allowed)
+            std::cout << "  block " << block << ": " << before << " samples before, " << after << " after" << std::endl;
+        CHECK (after == before + allowed);
+        CHECK (rig.late (untilTheHole) == 0);                                       // the same lateness: no hole any more
+        CHECK (rig.delay() == after);
+        CHECK (rig.late (untilTheHole + 1) >= 1);                                   // later still: a hole, and no second block
+        CHECK (rig.delay() == after);
+
+        rig.engine.stopProcessing();
+        rig.engine.reset();                         // Stop and Start: the machine is the same
+        rig.engine.startProcessing();
+        CHECK (rig.delay() == after);
+        rig.engine.stopProcessing();
+        rig.engine.prepareToPlay (48000.0, block, Rig::nodes);      // another device set-up starts afresh
+        rig.engine.startProcessing();
+        CHECK (rig.delay() == before && rig.engine.getExtraDelayMs() == 0.0);
+    }
+
+    // What is no late block: a long silence, what follows it, and the engine's own work
+    {
+        Rig rig (512);
+        const int before = rig.delay();
+        const int untilTheHole = rig.pullsUntilAHole();     // one that counts
+        rig.settle (300);                                   // and is over three seconds old
+        for (int i = 0; i < 3; ++i)
+            CHECK (rig.late (untilTheHole + 6) >= 6);       // held up, three times
+        CHECK (rig.engine.getExtraDelayMs() == 0.0);
+        for (int i = 0; i < 3; ++i)
+            CHECK (rig.late (untilTheHole) == 1);           // in the three seconds after it
+        CHECK (rig.engine.getExtraDelayMs() == 0.0);
+
+        rig.settle (300);
+        rig.newAlgorithm();                                 // a planned change
+        for (int i = 0; i < 3; ++i)
+            CHECK (rig.late (untilTheHole) == 1);
+        CHECK (rig.engine.getExtraDelayMs() == 0.0);
+        CHECK (rig.delay() == before);
+
+        rig.settle (300);
+        CHECK (rig.late (untilTheHole) == 1);               // the hold-ups cleared the count: one
+        CHECK (rig.late (untilTheHole) == 1);
+        CHECK (rig.engine.getExtraDelayMs() == 0.0);
+        CHECK (rig.late (untilTheHole) == 1);
+        CHECK (rig.engine.getExtraDelayMs() > 0.0);
+    }
+
+    // Three within a minute: two, a minute of sound, and two more are not
+    {
+        Rig rig (4096);
+        const int untilTheHole = rig.pullsUntilAHole();
+        CHECK (rig.late (untilTheHole) == 1);
+        rig.settle (61 * 48000 / 4096);
+        CHECK (rig.late (untilTheHole) == 1);
+        CHECK (rig.late (untilTheHole) == 1);
+        CHECK (rig.engine.getExtraDelayMs() == 0.0);
+        CHECK (rig.late (untilTheHole) == 1);
+        CHECK (rig.engine.getExtraDelayMs() > 0.0);
     }
 }
 
@@ -17365,6 +17553,7 @@ int main()
         testGpuReverbAtLargeDeviceBlocks();
         testReverbIsOnTimeAfterAHoldUp();
         testReverbHasNoHolesAfterTheEngineWasHeldUp();
+        testReverbAllowsItselfABlockWhereBlocksKeepComingLate();
         testFdnSizeTakesEffect();
         testReverbReturnProcessorMatrixStride();
         testReverbReturnProcessorAccumulatesOntoDirect();
