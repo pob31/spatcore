@@ -34,12 +34,14 @@ public:
         spec.numChannels = 1;
 
         convolvers.clear();
+        loadingQueues.clear();
         processBuffers.clear();
 
         for (int i = 0; i < numNodes; ++i)
         {
+            loadingQueues.push_back (std::make_unique<juce::dsp::ConvolutionMessageQueue> (4));
             convolvers.push_back (std::make_unique<juce::dsp::Convolution>(
-                juce::dsp::Convolution::NonUniform { 2048 }, convolutionQueue));
+                juce::dsp::Convolution::NonUniform { 2048 }, *loadingQueues.back()));
 
             // A new Convolution holds a unit impulse, which passes the input
             // through, and an IR takes up to a second to arrive from the loading
@@ -198,8 +200,10 @@ private:
         if (numToUse <= 0)
             return;
 
-        for (auto& conv : convolvers)
+        // Side by side, as the nodes are processed: the engine's thread waits for it
+        const auto load = [&] (int n)
         {
+            auto& conv = convolvers[static_cast<size_t> (n)];
             juce::AudioBuffer<float> trimmed (1, numToUse);
             trimmed.copyFrom (0, 0, cachedIRBuffer, 0, startSample, numToUse);
 
@@ -207,7 +211,13 @@ private:
                 juce::dsp::Convolution::Stereo::no,
                 juce::dsp::Convolution::Trim::no,
                 juce::dsp::Convolution::Normalise::yes);
-        }
+        };
+
+        if (parallel != nullptr)
+            parallel->parallelFor (static_cast<int> (convolvers.size()), load);
+        else
+            for (int n = 0; n < static_cast<int> (convolvers.size()); ++n)
+                load (n);
     }
 
     //==========================================================================
@@ -218,8 +228,12 @@ private:
 
     juce::dsp::ProcessSpec spec {};
 
-    juce::dsp::ConvolutionMessageQueue convolutionQueue { 32 };
-    std::vector<std::unique_ptr<juce::dsp::Convolution>> convolvers;
+    // One queue per node. A convolver writes to its queue while it processes, a
+    // queue takes one writer at a time, and the nodes run on several threads.
+    // Short on purpose: when it is full, the convolver keeps the newest IR only,
+    // where JUCE's own queue would hold a thousand of them.
+    std::vector<std::unique_ptr<juce::dsp::ConvolutionMessageQueue>> loadingQueues;
+    std::vector<std::unique_ptr<juce::dsp::Convolution>> convolvers;    // after the queues they write to
     std::vector<juce::AudioBuffer<float>> processBuffers;
 
     juce::File currentIRFile;

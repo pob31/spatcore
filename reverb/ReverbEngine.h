@@ -23,6 +23,7 @@
 #include <mutex>
 #include <numeric>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace spatcore::reverb {
@@ -54,6 +55,8 @@ public:
     ~ReverbEngine() override
     {
         stopThread (1000);
+        if (retiring.joinable())
+            retiring.join();
     }
 
     /** Optional audio workgroup, joined by the reverb thread and its fork-join pool.
@@ -95,10 +98,12 @@ public:
             nodeInputBuffers.back()->setSize (ringSize);
 
             nodeOutputBuffers.push_back (std::make_unique<LockFreeRingBuffer>());
-            nodeOutputBuffers.back()->setSize (ringSize);
+            // All that a full input ring gives at once, on top of what is there
+            nodeOutputBuffers.back()->setSize (2 * ringSize);
         }
 
         nodeTiming = std::vector<NodeTiming> (static_cast<size_t> (juce::jmax (0, numNodes)));
+        extraCushion.store (0, std::memory_order_relaxed);      // another block size: to be found out again
         writeOutputCushion();
 
         // Working buffers for internal processing
@@ -196,11 +201,32 @@ public:
     {
         if (nodeIndex >= 0 && nodeIndex < (int) nodeInputBuffers.size())
         {
-            const int refused = numSamples - nodeInputBuffers[nodeIndex]->write (data, numSamples);
-            if (refused > 0)
-                noteLostInput (nodeIndex, refused);
+            // The whole block or none of it. A part would leave the ring out of
+            // step with the engine's blocks: some samples would always wait for
+            // the next push, and the cushion is not worked out for those.
+            if (hasRoomFor (numSamples, nodeIndex))
+                nodeInputBuffers[nodeIndex]->write (data, numSamples);
+            else
+                noteLostInput (nodeIndex, numSamples);
         }
         notify();  // Wake reverb worker thread immediately (immune to timer coalescing)
+    }
+
+    /** Whether every node can take a block. For a thread that pushes to all of
+        them, and asks once: the engine empties the rings one after the other,
+        node 0 first, so while they are full some could take a block that others
+        refused, and those nodes would stay a block behind. */
+    bool hasRoomForAll (int numSamples) const
+    {
+        return nodeInputBuffers.empty() || hasRoomFor (numSamples, (int) nodeInputBuffers.size() - 1);
+    }
+
+    /** How much later than at its start the reverb may play, in ms, because blocks
+        kept arriving late (noteLateBlock): 0, or one device block. A node plays
+        later by what it was late by, up to this. Until the next prepareToPlay(). */
+    double getExtraDelayMs() const noexcept
+    {
+        return sampleRate > 0.0 ? 1000.0 * extraCushion.load (std::memory_order_relaxed) / sampleRate : 0.0;
     }
 
     /** Input that will never be pushed: that much less output is still to come.
@@ -219,6 +245,10 @@ public:
         was held up has made up for it. It is skipped as soon as there is more
         than the cushion holds, or the reverb would stay that much later until
         the next start.
+
+        Unless blocks keep arriving just too late (noteLateBlock): each one is a
+        hole, and the reverb then plays one device block later instead, by keeping
+        that much of what arrived late.
         @param nodeIndex    Reverb node index (0-based)
         @param dest         Destination buffer
         @param numSamples   Number of samples
@@ -234,11 +264,30 @@ public:
         auto& ring = *nodeOutputBuffers[static_cast<size_t> (nodeIndex)];
         auto& timing = nodeTiming[static_cast<size_t> (nodeIndex)];
         timing.late = juce::jmax (0, timing.late - timing.lostInput.exchange (0, std::memory_order_relaxed));
+        const int ready = ring.getAvailableData();
+
+        // The engine at work of its own, or just done with it: what is late then says
+        // nothing about the machine
+        if (const auto work = ownWork.load (std::memory_order_relaxed); work != timing.ownWorkSeen || (work & 1) != 0)
+        {
+            timing.ownWorkSeen = work;
+            timing.settledAt = timing.pulled + static_cast<juce::int64> (kSettleSeconds * sampleRate);
+        }
+
+        // A hole that is over, now that it is known how long it was
+        if (timing.silentPulls > 0 && ready >= numSamples)
+            noteLateBlock (timing, numSamples);
+
+        if (const int keep = juce::jmin (timing.late, extraCushion.load (std::memory_order_relaxed) - timing.kept); keep > 0)
+        {
+            timing.late -= keep;
+            timing.kept += keep;
+        }
 
         // Never into the cushion: were `late` ever counted too high, every pull
         // after this one would come up short.
-        const int ready = ring.getAvailableData();
-        const int surplus = ready + nodeInputBuffers[static_cast<size_t> (nodeIndex)]->getAvailableData() - cushionLength;
+        const int surplus = ready + nodeInputBuffers[static_cast<size_t> (nodeIndex)]->getAvailableData()
+                            - cushionLength - timing.kept;
         const int skip = juce::jmax (0, juce::jmin (timing.late, ready - numSamples, surplus));
         timing.late -= skip;
 
@@ -261,7 +310,9 @@ public:
             dest[i] = dest[i] * in + (i < kept ? skipped[i] * (1.0f - in) : 0.0f);
         }
 
+        timing.pulled += numSamples;
         timing.wasSilent = samplesRead < numSamples;
+        timing.silentPulls = timing.wasSilent ? timing.silentPulls + 1 : 0;
         if (timing.wasSilent)
         {
             juce::FloatVectorOperations::clear (dest + samplesRead, numSamples - samplesRead);
@@ -297,8 +348,9 @@ public:
     /** Set the active algorithm instance. Ownership is transferred. */
     void setAlgorithm (std::unique_ptr<ReverbAlgorithm> newAlgorithm)
     {
+        const OwnWork work (*this);
         juce::SpinLock::ScopedLockType lock (algorithmLock);
-        algorithm = std::move (newAlgorithm);
+        std::swap (algorithm, newAlgorithm);        // the old one goes after the lock
 
         if (algorithm && sampleRate > 0)
         {
@@ -575,6 +627,11 @@ public:
     }
 
 private:
+    bool hasRoomFor (int numSamples, int nodeIndex) const
+    {
+        return nodeInputBuffers[static_cast<size_t> (nodeIndex)]->getAvailableSpace() >= numSamples;
+    }
+
     void setPendingIR (juce::AudioBuffer<float>&& buffer, const juce::File& file, double fileSR)
     {
         // Store the IR for the engine thread to pick up during fade. The
@@ -594,18 +651,14 @@ private:
     }
 
 public:
-    /** Set IR parameters (trim, length). Only effective for IR algorithm.
-        Values are retained so rebuilt instances (backend switches) get them
-        re-applied without a UI re-push. */
+    /** Set IR parameters (trim, length). Only effective for IR algorithm, once
+        they have rested: see applyIrParameters. Values are retained so rebuilt
+        instances (backend switches) get them re-applied without a UI re-push. */
     void setIRParameters (float trimMs, float lengthSec)
     {
         lastIRTrimMs.store (trimMs, std::memory_order_relaxed);
         lastIRLengthSec.store (lengthSec, std::memory_order_relaxed);
         haveIRParams.store (true, std::memory_order_release);
-
-        juce::SpinLock::ScopedLockType lock (algorithmLock);
-        if (auto* ir = dynamic_cast<ReverbIRAlgorithmBase*> (algorithm.get()))
-            ir->setIRParameters (trimMs, lengthSec);
     }
 
     /** Set pre-processor parameters (per-node EQ + global compressor). */
@@ -676,6 +729,8 @@ private:
         // reverb worker group ends up in the same workgroup.
         juce::WorkgroupToken wgToken;
         uint32_t wgSeenGeneration = 0;
+
+        applyIrParameters (static_cast<int> (sampleRate));      // changed while stopped
 
         while (! threadShouldExit())
         {
@@ -788,6 +843,7 @@ private:
         }
 
         rebuildFdnForItsSize (numSamples);
+        applyIrParameters (numSamples);
 
         // Apply pending pre/post processor parameter changes
         if (preParamsChanged.load (std::memory_order_acquire))
@@ -962,6 +1018,39 @@ private:
         fdnBackendChangeRequested.store (true, std::memory_order_release);
         int none = FadeNone;
         fadeState.compare_exchange_strong (none, FadingOut, std::memory_order_acq_rel);
+    }
+
+    /** Engine thread. A new trim or length loads the whole IR again, for every
+        node: once the values have rested, not at each step of a slider. */
+    void applyIrParameters (int numSamples)
+    {
+        if (! haveIRParams.load (std::memory_order_acquire))
+            return;
+
+        const std::pair<float, float> wanted { lastIRTrimMs.load (std::memory_order_relaxed),
+                                               lastIRLengthSec.load (std::memory_order_relaxed) };
+        if (currentAlgorithmType != IR || wanted == irParamsApplied)    // installAlgorithm() takes the newest
+        {
+            irParamsRested = 0;
+            return;
+        }
+
+        if (wanted != irParamsSeen)
+        {
+            irParamsSeen = wanted;
+            irParamsRested = 0;
+        }
+
+        irParamsRested += numSamples;
+        if (irParamsRested < static_cast<int> (sampleRate * 0.25))
+            return;
+
+        irParamsRested = 0;
+        irParamsApplied = wanted;
+        const OwnWork work (*this);
+        const juce::SpinLock::ScopedLockType lock (algorithmLock);
+        if (auto* ir = dynamic_cast<ReverbIRAlgorithmBase*> (algorithm.get()))
+            ir->setIRParameters (wanted.first, wanted.second);
     }
 
 #if WFS_GPU_NATIVE
@@ -1242,11 +1331,18 @@ private:
         division from flooring to 0 at large blocks. */
     void writeOutputCushion()
     {
+        // The block the reverb allowed itself stays over a stop and a start: the
+        // machine is the same one
+        const int extra = extraCushion.load (std::memory_order_relaxed);
         for (auto& timing : nodeTiming)      // in place: the feed thread may be pushing
         {
             timing.lostInput.store (0, std::memory_order_relaxed);
             timing.late = 0;
             timing.wasSilent = false;
+            timing.kept = extra;
+            timing.silentPulls = timing.lateBlocks = 0;
+            timing.pulled = timing.firstLateAt = timing.settledAt = 0;
+            timing.ownWorkSeen = ownWork.load (std::memory_order_relaxed);
         }
         std::vector<float> silence (static_cast<size_t> (internalBlockSize), 0.0f);
         const int cushionSamples = juce::jmax (internalBlockSize, static_cast<int> (sampleRate * 0.016));
@@ -1257,7 +1353,7 @@ private:
                                               (onePull + internalBlockSize - 1) / internalBlockSize);
         cushionLength = prefillBlocks * internalBlockSize;
         for (auto& buf : nodeOutputBuffers)
-            for (int b = 0; b < prefillBlocks; ++b)
+            for (int b = 0; b < prefillBlocks + extra / internalBlockSize; ++b)
                 buf->write (silence.data(), internalBlockSize);
     }
 
@@ -1266,6 +1362,7 @@ private:
         so rebuilt instances need no UI re-push. Runs at fade silence. */
     void installAlgorithm (int type)
     {
+        const OwnWork work (*this);
         std::unique_ptr<ReverbAlgorithm> newAlgo;
         switch (type)
         {
@@ -1294,8 +1391,11 @@ private:
         if (auto* ir = dynamic_cast<ReverbIRAlgorithmBase*> (newAlgo.get()))
         {
             if (haveIRParams.load (std::memory_order_acquire))
-                ir->setIRParameters (lastIRTrimMs.load (std::memory_order_relaxed),
-                                     lastIRLengthSec.load (std::memory_order_relaxed));
+            {
+                irParamsApplied = { lastIRTrimMs.load (std::memory_order_relaxed),
+                                    lastIRLengthSec.load (std::memory_order_relaxed) };
+                ir->setIRParameters (irParamsApplied.first, irParamsApplied.second);
+            }
 
             // Reload the retained IR (copy — the original stays retained for
             // the next rebuild).
@@ -1314,9 +1414,26 @@ private:
 
         {
             juce::SpinLock::ScopedLockType lock (algorithmLock);
-            algorithm = std::move (newAlgo);
+            std::swap (algorithm, newAlgo);
             attachIRDiagnostics();
         }
+        retire (std::move (newAlgo));
+    }
+
+    /** Takes an algorithm that is out of use apart, not under the lock. The CPU IR
+        waits for the loading thread of every node, up to 10 ms for each, or as
+        long as an IR takes that is being loaded: not on the engine's thread,
+        whose input would overflow meanwhile. */
+    void retire (std::unique_ptr<ReverbAlgorithm> old)
+    {
+        if (dynamic_cast<IRAlgorithm*> (old.get()) == nullptr)
+            return;
+        retiring = std::thread ([gone = std::move (old), before = std::move (retiring)]() mutable
+        {
+            if (before.joinable())
+                before.join();
+            gone.reset();
+        });
     }
 
     void attachIRDiagnostics()
@@ -1356,10 +1473,72 @@ private:
         std::atomic<int> lostInput { 0 };   // reported by the thread that pushes, taken by the audio thread
         int late = 0;                       // audio thread: played as silence, and still to arrive
         bool wasSilent = false;             // audio thread: the last pull ended in silence
+
+        // Audio thread: see noteLateBlock()
+        int kept = 0;                       // of what arrived late, not skipped: it plays that much later
+        int silentPulls = 0;                // in a row, up to now
+        int lateBlocks = 0;                 // short holes since firstLateAt
+        juce::int64 pulled = 0, firstLateAt = 0, settledAt = 0;     // in samples pulled since the start
+        juce::uint32 ownWorkSeen = 0;
     };
     std::vector<NodeTiming> nodeTiming;
     static constexpr int kSkipFadeSamples = 64;
     int cushionLength = 0;
+
+    /** Audio thread, when a hole is over. A block that comes just too late leaves
+        a hole, and is skipped to be on time again: right for one that is late
+        once. Where they keep coming late - the third within a minute - the reverb
+        plays one device block later from then on, which is that much more time
+        for the next ones, and costs a healthy machine nothing. A long silence is no
+        late block: something held the engine up, and what follows it while everybody
+        catches up does not count either. Nor does what is late while the engine
+        builds another algorithm or loads an IR (OwnWork).
+
+        Each node keeps what it was late by, so one that was not late when the
+        others were plays that much earlier than they do until its next hole. */
+    void noteLateBlock (NodeTiming& timing, int numSamples)
+    {
+        const auto seconds = [this] (double s) { return static_cast<juce::int64> (s * sampleRate); };
+
+        // One late answer is a device block missing: several pulls of a small one
+        if (timing.silentPulls > juce::jmax (kPullsOfALateBlock, oneLatePull() / juce::jmax (1, numSamples)))
+        {
+            timing.lateBlocks = 0;
+            timing.settledAt = timing.pulled + seconds (kSettleSeconds);
+            return;
+        }
+        if (timing.pulled < timing.settledAt)
+            return;
+
+        if (timing.lateBlocks == 0 || timing.pulled - timing.firstLateAt > seconds (60.0))
+        {
+            timing.lateBlocks = 0;
+            timing.firstLateAt = timing.pulled;
+        }
+        if (++timing.lateBlocks >= kLateBlocksToAllowOne)
+            extraCushion.store (oneLatePull(), std::memory_order_relaxed);          // one, and no more
+    }
+    static constexpr int kPullsOfALateBlock = 2, kLateBlocksToAllowOne = 3;
+    static constexpr double kSettleSeconds = 3.0;
+
+    /** Around what holds the engine up by its own doing, on whichever thread: odd
+        while it lasts. */
+    struct OwnWork
+    {
+        explicit OwnWork (ReverbEngine& e) : engine (e) { engine.ownWork.fetch_add (1, std::memory_order_relaxed); }
+        ~OwnWork()                                      { engine.ownWork.fetch_add (1, std::memory_order_relaxed); }
+        ReverbEngine& engine;
+    };
+    std::atomic<juce::uint32> ownWork { 0 };
+
+    /** What a late answer of the engine leaves missing: a device block, in whole
+        blocks of the engine's. */
+    int oneLatePull() const noexcept
+    {
+        const int blocks = (juce::jmax (currentBlockSize, internalBlockSize) + internalBlockSize - 1) / internalBlockSize;
+        return blocks * internalBlockSize;
+    }
+    std::atomic<int> extraCushion { 0 };    // samples; written by the audio thread, and with the engine stopped
 
     // Working buffers (numNodes channels x internalBlockSize samples)
     juce::AudioBuffer<float> nodeInputBlock;
@@ -1368,12 +1547,18 @@ private:
     // Active algorithm (nullptr = silence pass-through)
     std::unique_ptr<ReverbAlgorithm> algorithm;
     juce::SpinLock algorithmLock;
+    std::thread retiring;           // see retire()
     int currentAlgorithmType = -1;  // -1 = none set yet
 
     // Engine thread: see rebuildFdnForItsSize.
     float installedFdnSize = 1.0f;
     float fdnSizeSeen = 1.0f;
     int fdnSizeSettled = 0;
+
+    // Engine thread: see applyIrParameters. Trim in ms, length in seconds; none yet
+    std::pair<float, float> irParamsApplied { -1.0f, -1.0f };
+    std::pair<float, float> irParamsSeen { -1.0f, -1.0f };
+    int irParamsRested = 0;
 
     // Thread-safe parameter passing
     AlgorithmParameters pendingParams;
