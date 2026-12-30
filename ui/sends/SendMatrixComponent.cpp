@@ -1,7 +1,9 @@
 #include "SendMatrixComponent.h"
+#include "../TypedValue.h"
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace spatcore
 {
@@ -171,6 +173,13 @@ void SendMatrixComponent::refresh()
     if (selectedCell.x >= numColumns || selectedCell.y >= numRows)
         selectedCell = { -1, -1 };
 
+    // The rows or columns moved under an open field: what was typed was meant
+    // for another cell.
+    if (cellEditor != nullptr
+        && (editedCell.x >= numColumns || editedCell.y >= numRows
+            || rowLabelOf (editedCell.y) + "\n" + columnLabelOf (editedCell.x) != editedCellName))
+        endCellEdit (false);
+
     updateScrollBars();
     repaint();
 }
@@ -295,6 +304,8 @@ void SendMatrixComponent::updateScrollBars()
 
     horizontalScroll.setVisible (maxScrollX > 0);
     verticalScroll.setVisible (maxScrollY > 0);
+
+    layoutCellEditor();
 }
 
 void SendMatrixComponent::scrollToMakeVisible (juce::Point<int> cell)
@@ -557,7 +568,11 @@ void SendMatrixComponent::drawCell (juce::Graphics& g, juce::Rectangle<int> boun
     {
         g.setColour (on ? pal.textPrimary : pal.textDisabled);
         g.setFont (juce::jmax (8.0f, 9.5f * uiScale()));
-        g.drawText (juce::String (levelDb, 0), inner, juce::Justification::centred, false);
+        // A decimal only where there is one, so a typed -12.5 reads back as typed
+        const int whole = juce::roundToInt (levelDb);
+        g.drawText (std::abs (levelDb - static_cast<float> (whole)) < 0.05f ? juce::String (whole)
+                                                                            : juce::String (levelDb, 1),
+                    inner, juce::Justification::centred, false);
     }
 
     if (hoveredCell.x == column && hoveredCell.y == row)
@@ -643,9 +658,108 @@ void SendMatrixComponent::timerCallback()
         stopTimer();
 }
 
+//==============================================================================
+// The level field
+
+void SendMatrixComponent::beginCellEdit (juce::Point<int> cell)
+{
+    endCellEdit (true);
+
+    if (cell.x < 0 || cell.x >= numColumns || cell.y < 0 || cell.y >= numRows
+        || forbidden (cell.y, cell.x) || visibleIndexOfSourceRow (cell.y) < 0)
+        return;
+
+    scrollToMakeVisible (cell);
+    selectedCell = cell;
+    editedCell = cell;
+    editedCellName = rowLabelOf (cell.y) + "\n" + columnLabelOf (cell.x);
+    editorOpenedWith = juce::String (levelOf (cell.y, cell.x), 1);
+
+    const auto pal = palette();
+    cellEditor = std::make_unique<juce::TextEditor>();
+    cellEditor->setTitle (describeCell (cell.y, cell.x));
+    cellEditor->setColour (juce::TextEditor::backgroundColourId, pal.background);
+    cellEditor->setColour (juce::TextEditor::textColourId, pal.textPrimary);
+    cellEditor->setColour (juce::TextEditor::outlineColourId, pal.selection);
+    cellEditor->setColour (juce::TextEditor::focusedOutlineColourId, pal.selection);
+    cellEditor->setFont (juce::Font (juce::FontOptions (juce::jmax (9.0f, 11.0f * uiScale()))));
+    cellEditor->setJustification (juce::Justification::centred);
+    cellEditor->setBorder (juce::BorderSize<int> (1));
+    cellEditor->setIndents (1, 0);
+    cellEditor->setText (editorOpenedWith, false);
+    cellEditor->addListener (this);
+    addAndMakeVisible (*cellEditor);
+
+    layoutCellEditor();                 // closes it again if the grid has no room for the cell
+    if (cellEditor != nullptr)
+    {
+        cellEditor->grabKeyboardFocus();
+        cellEditor->selectAll();
+    }
+    repaint();
+}
+
+void SendMatrixComponent::endCellEdit (bool applyTypedLevel)
+{
+    if (cellEditor == nullptr)
+        return;
+
+    // Out of the member first: closing the field moves the focus, which calls
+    // back in here.
+    auto closing = std::move (cellEditor);
+    const auto cell = std::exchange (editedCell, { -1, -1 });
+    const auto text = closing->getText();
+    const bool hadFocus = closing->hasKeyboardFocus (true);
+
+    closing->removeListener (this);
+    closing.reset();
+
+    if (hadFocus)
+    {
+        grabKeyboardFocus();
+        keyboardNavigationActive = true;    // the arrows go on from this cell
+    }
+    repaint();
+
+    if (! applyTypedLevel || text == editorOpenedWith)
+        return;
+
+    const auto levelDb = typed::number (text);
+    if (! levelDb.has_value())
+        return;                             // no number: the cell keeps its level
+
+    if (onGestureStart)
+        onGestureStart (tr ("sends.gesture.level"));
+    setCellLevel (cell.y, cell.x, *levelDb, true);
+    announceNow (describeCell (cell.y, cell.x));
+}
+
+/** Keeps the field over its cell, and closes it once the cell is out of view. */
+void SendMatrixComponent::layoutCellEditor()
+{
+    if (cellEditor == nullptr)
+        return;
+
+    const int vi = visibleIndexOfSourceRow (editedCell.y);
+    const auto bounds = vi >= 0 ? cellBounds (vi, editedCell.x) : juce::Rectangle<int>();
+    if (bounds.isEmpty() || ! gridArea().contains (bounds))
+        endCellEdit (true);
+    else
+        cellEditor->setBounds (bounds);
+}
+
 void SendMatrixComponent::mouseDown (const juce::MouseEvent& e)
 {
+    // The click that closes an open field does only that: a live send is not
+    // switched by the click that ends the typing. A right click goes on, and
+    // opens the field of the cell it is on.
+    const bool closedField = cellEditor != nullptr;
+    endCellEdit (true);
+
     grabKeyboardFocus();
+
+    if (closedField && ! e.mods.isPopupMenu())
+        return;
 
     int headerGroup = 0;
     const auto cell = cellAt (e.getPosition(), &headerGroup);
@@ -663,8 +777,11 @@ void SendMatrixComponent::mouseDown (const juce::MouseEvent& e)
     if (cell.x < 0 || cell.y < 0)
         return;
 
-    if (e.mods.isRightButtonDown() || e.mods.isPopupMenu())
+    if (e.mods.isPopupMenu())           // right button, or Ctrl + click on macOS
+    {
+        beginCellEdit (cell);
         return;
+    }
 
     dragCell = cell;
     dragStartLevelDb = levelOf (cell.y, cell.x);
@@ -777,6 +894,7 @@ void SendMatrixComponent::scrollBarMoved (juce::ScrollBar* bar, double newRangeS
     else if (bar == &verticalScroll)
         scrollOffsetY = static_cast<int> (newRangeStart);
 
+    layoutCellEditor();
     repaint();
 }
 
