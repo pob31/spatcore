@@ -2,6 +2,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "SendMatrixConfig.h"
+#include <memory>
 #include <vector>
 
 namespace spatcore
@@ -23,8 +24,9 @@ namespace sends
     under two scroll bars, and the Stream Deck navigation block.
 
     A cell draws its switch as the fill and its level as a bar inside it. Click
-    toggles the switch; a vertical drag sets the level (Shift = fine); the
-    wheel nudges it; the diagonal is hatched and inert. Rows in the same group
+    toggles the switch; a vertical drag sets the level (Shift = fine); a right
+    click opens a field over the cell to type it in dB; the wheel nudges it;
+    the diagonal is hatched and inert. Rows in the same group
     sit under one collapsible header, so an isolated bunch of effects reads as
     one block. Column badges come from the host: a column inside a feedback
     cycle, and a column fed by an input, which is the entry point of its bunch.
@@ -32,9 +34,15 @@ namespace sends
     A drag emits at most one onCellLevelChanged per cell per throttle window
     (20 ms): a level write is a read-modify-write of a whole packed row on the
     host side, and sixty of them per second per cell is what a mouse produces.
+
+    THE LEVEL FIELD. Enter, Tab or a click anywhere else applies what was typed,
+    as one gesture; Esc, or a text with no number in it, writes nothing, and so
+    does a field left as it was opened. The click in the matrix that closes the
+    field does only that: it never switches the send it lands on.
 */
 class SendMatrixComponent : public juce::Component,
                             private juce::ScrollBar::Listener,
+                            private juce::TextEditor::Listener,
                             private juce::Timer
 {
 public:
@@ -72,6 +80,16 @@ public:
 
     /** Nudge the selected cell's level by a step (dB). */
     void nudgeSelectedLevel (float deltaDb);
+
+    /** Open the level field over a cell, as a right click does. Nothing opens
+        on a forbidden cell or one folded away in a collapsed group. */
+    void beginCellEdit (juce::Point<int> cell);
+
+    /** Close the level field, applying what was typed or not. */
+    void endCellEdit (bool applyTypedLevel);
+
+    /** The open level field, or nullptr. */
+    juce::TextEditor* getCellEditor() const noexcept { return cellEditor.get(); }
 
     void scrollByCell (int dx, int dy);
 
@@ -158,6 +176,10 @@ private:
     void flushPendingLevel();
     void timerCallback() override;
     void scrollBarMoved (juce::ScrollBar*, double newRangeStart) override;
+    void textEditorReturnKeyPressed (juce::TextEditor&) override  { endCellEdit (true); }
+    void textEditorEscapeKeyPressed (juce::TextEditor&) override  { endCellEdit (false); }
+    void textEditorFocusLost (juce::TextEditor&) override         { endCellEdit (true); }
+    void layoutCellEditor();
     void announceSelectedCell();
     juce::String describeCell (int row, int column) const;
 
@@ -190,6 +212,12 @@ private:
     // Keyboard / remote
     juce::Point<int> selectedCell { -1, -1 };
     bool keyboardNavigationActive = false;
+
+    // The level field, while one is open
+    std::unique_ptr<juce::TextEditor> cellEditor;
+    juce::Point<int> editedCell { -1, -1 };
+    juce::String editedCellName;        // the row and column it was opened on
+    juce::String editorOpenedWith;      // its text then: unchanged, nothing is written
 
     // Throttle: one level write per cell per window
     juce::Point<int> pendingCell { -1, -1 };
