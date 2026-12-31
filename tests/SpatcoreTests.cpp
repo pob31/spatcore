@@ -5800,6 +5800,54 @@ static void testSofaLoaderAndRenderer()
         CHECK (std::abs (bestLag - (int) std::lround (relL * fs)) <= 3);
     }
 }
+
+// A set whose tables do not go with what the file says of itself is refused
+// with its reason, and a sound one loads from a folder with any name.
+static void testSofaFilesRefused()
+{
+    using namespace spatcore::binaural;
+
+    juce::MemoryBlock sound;
+    CHECK (juce::File (SPATCORE_TEST_SOFA_FIXTURE).loadFileAsData (sound));
+
+    const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                            .getChildFile (juce::String::fromUTF8 ("spatcore D\xc3\xa9mo \xc3\xa9t\xc3\xa9 ")
+                                           + juce::String (juce::Random::getSystemRandom().nextInt (1 << 30)));
+    CHECK (folder.createDirectory().wasOk());
+
+    // The same file with every `from` as `to`, of the same length
+    const auto loadChanged = [&] (const std::string& from, const std::string& to)
+    {
+        jassert (from.size() == to.size());
+        std::string bytes (static_cast<const char*> (sound.getData()), sound.getSize());
+        int changed = 0;
+        for (auto at = bytes.find (from); ! from.empty() && at != std::string::npos; at = bytes.find (from, at + 1), ++changed)
+            bytes.replace (at, to.size(), to);
+        CHECK (from.empty() || changed > 0);
+
+        const auto file = folder.getChildFile ("set.sofa");
+        CHECK (file.replaceWithData (bytes.data(), bytes.size()));
+        return sofa::loadSofaFile (file, 48000.0);
+    };
+    const auto dimension = [] (int value)
+    {
+        return ("This is a netCDF dimension but not a netCDF variable." + juce::String (value).paddedLeft (' ', 10)).toStdString();
+    };
+
+    CHECK (loadChanged ({}, {}).database != nullptr);
+
+    for (const auto& [from, to] : { std::pair<std::string, std::string> { "Data.Delay", "Data.Delax" },     // no table of delays
+                                    { "Data.IR", "Data.IS" },                                               // no responses
+                                    { dimension (256), dimension (512) },                                   // longer responses than there are
+                                    { dimension (8802), dimension (8801) } })                               // one measurement fewer
+    {
+        const auto refused = loadChanged (from, to);
+        CHECK (refused.database == nullptr);
+        CHECK (refused.status.contains ("a table is missing"));
+    }
+
+    CHECK (folder.deleteRecursively());
+}
 #endif // SPATCORE_TEST_SOFA_FIXTURE
 
 
@@ -18153,6 +18201,7 @@ int main()
         testMcpDispatcherTakesAnAppsCatalogAndRunsOnTheCaller();
 #ifdef SPATCORE_TEST_SOFA_FIXTURE
         testSofaLoaderAndRenderer();
+        testSofaFilesRefused();
 #endif
         // Last: these need the MessageManager (the tier enforcement and the
         // queue's drain are juce::Timers). One scope around both brings it up

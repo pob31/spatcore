@@ -55,6 +55,19 @@ inline void directionToSofaCartesian (float azRad, float elRad, float radius,
     z = radius * std::sin (elRad);            // up
 }
 
+/** What libmysofa's number says, for the errors a file can cause by itself. */
+inline juce::String errorText (int err)
+{
+    switch (err)
+    {
+        case MYSOFA_INVALID_DIMENSIONS:     return "a table is missing, or not of the size the file says";
+        case MYSOFA_INVALID_FORMAT:         return "damaged, or with values no measurement has";
+        case MYSOFA_INVALID_ATTRIBUTES:     return "not a set of head-related impulse responses";
+        case MYSOFA_NO_MEMORY:              return "not enough memory";
+        default:                            return "libmysofa error " + juce::String (err);
+    }
+}
+
 inline LoadResult loadSofaFile (const juce::File& file, double targetSampleRate)
 {
     LoadResult result;
@@ -71,8 +84,7 @@ inline LoadResult loadSofaFile (const juce::File& file, double targetSampleRate)
                                      (float) targetSampleRate, &filterLength, &err);
     if (easy == nullptr)
     {
-        result.status = "Failed to load SOFA file (libmysofa error "
-                      + juce::String (err) + "): " + file.getFileName();
+        result.status = "Failed to load SOFA file (" + errorText (err) + "): " + file.getFileName();
         return result;
     }
 
