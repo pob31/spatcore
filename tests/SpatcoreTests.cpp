@@ -2407,6 +2407,44 @@ static juce::OSCBundle oscBundleChain (int bundles)
     return b;
 }
 
+/*  64-bit numbers, as Max and scripts send them, are numbers; and one message of a
+    bundle that does not read does not take the others with it, for a caller that
+    asks to be told. */
+static void testOscWideNumbersAndUnreadMessages()
+{
+    namespace P = spatcore::control::osc::OSCParser;
+    const auto read = [] (const OscBytes& b) { int pos = 0; return P::parseMessage (b.data(), b.size(), pos); };
+
+    OscBytes wide;      // 2.5, -7, 2^40, then a plain int behind them
+    wide.str ("/a").str (",dhhi").i32 (0x40040000u).i32 (0).i32 (0xFFFFFFFFu).i32 (0xFFFFFFF9u).i32 (0x100u).i32 (0).i32 (5);
+    const auto message = read (wide);
+    CHECK (message.size() == 4);
+    CHECK (message[0].isFloat32() && message[0].getFloat32() == 2.5f);
+    CHECK (message[1].isInt32() && message[1].getInt32() == -7);
+    CHECK (message[2].isFloat32() && message[2].getFloat32() == 1099511627776.0f);
+    CHECK (message[3].isInt32() && message[3].getInt32() == 5);
+
+    bool refused = false;
+    try { OscBytes cut; cut.str ("/a").str (",d").i32 (0x40040000u); read (cut); }
+    catch (const juce::OSCFormatError&) { refused = true; }
+    CHECK (refused);
+
+    OscBytes bundle;    // a good message, one with a tag nobody knows, another good one
+    bundle.bundleHeader().i32 (12).str ("/a").str (",i").i32 (1)
+                         .i32 (16).str ("/b").str (",t").i32 (0).i32 (0)
+                         .i32 (12).str ("/c").str (",i").i32 (3);
+    int pos = 0;
+    juce::StringArray unread;
+    const auto kept = P::parseBundle (bundle.data(), bundle.size(), pos, 0, &unread);
+    CHECK (kept.size() == 2 && kept[1].getMessage().getAddressPattern().toString() == "/c");
+    CHECK (unread.size() == 1 && unread[0] == "/b");
+
+    refused = false;
+    try { parseOscBundle (bundle.data(), bundle.size()); }
+    catch (const juce::OSCFormatError&) { refused = true; }
+    CHECK (refused);
+}
+
 static void testOscBundleDepthCap()
 {
     namespace S = spatcore::control::osc::OSCSerializer;
@@ -18070,6 +18108,7 @@ int main()
         testOscBundleElementSizeOverflow();
         testOscBundleElementsKeepToTheirOwnBytes();
         testOscBundleDepthCap();
+        testOscWideNumbersAndUnreadMessages();
         testTreeParameterStoreInterceptorRefuses();
         testXmlPersistenceSavesWholeFilesOnly();
         testXmlPersistenceValidatesAppendedNodes();
