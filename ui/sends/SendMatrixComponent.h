@@ -38,7 +38,10 @@ namespace sends
     THE LEVEL FIELD. Enter, Tab or a click anywhere else applies what was typed,
     as one gesture; Esc, or a text with no number in it, writes nothing, and so
     does a field left as it was opened. The click in the matrix that closes the
-    field does only that: it never switches the send it lands on.
+    field does only that: it never switches the send it lands on. Nor does the
+    keyboard: Enter is ignored for a moment after the field has closed, and when
+    the field closed by itself (its row or column became another channel) Enter,
+    Space, '+' and '-' wait until a cell is chosen again.
 */
 class SendMatrixComponent : public juce::Component,
                             private juce::ScrollBar::Listener,
@@ -106,6 +109,7 @@ public:
     void mouseExit (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
     bool keyPressed (const juce::KeyPress&) override;
+    bool keyStateChanged (bool isKeyDown) override;
     void focusGained (FocusChangeType) override;
     void focusLost (FocusChangeType) override;
 
@@ -122,6 +126,7 @@ private:
     juce::String rowLabelOf (int row) const;
     juce::Colour rowColourOf (int row) const;
     juce::String columnLabelOf (int column) const;
+    juce::String identityOf (juce::Point<int> cell) const;
     int groupOf (int row) const;
     juce::String groupLabelOf (int group) const;
     int selectedColumnOf() const;
@@ -216,8 +221,11 @@ private:
     // The level field, while one is open
     std::unique_ptr<juce::TextEditor> cellEditor;
     juce::Point<int> editedCell { -1, -1 };
-    juce::String editedCellName;        // the row and column it was opened on
+    juce::String editedCellIdentity;    // the row and column it was opened on
     juce::String editorOpenedWith;      // its text then: unchanged, nothing is written
+    juce::uint32 enterIgnoredUntilMs = 0;   // an Enter meant for the field that has just closed
+    bool chooseCellFirst = false;       // the field closed by itself: what is typed on is not for this cell
+    bool switchKeyHeld = false;         // Enter or Space, still down: its repeats switch nothing
 
     // Throttle: one level write per cell per window
     juce::Point<int> pendingCell { -1, -1 };
@@ -225,6 +233,7 @@ private:
     bool hasPending = false;
     static constexpr int kThrottleMs = 20;
     static constexpr float kNudgeDb = 1.0f;
+    static constexpr int kEnterAfterFieldMs = 1000;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SendMatrixComponent)
 };

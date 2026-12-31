@@ -68,6 +68,12 @@ struct SendMatrixConfig
     std::function<juce::Colour (int row)> rowColour;
     std::function<juce::String (int column)> columnLabel;
 
+    /** What tells a row or a column from the others whatever it is called: it stays
+        when the channel is renamed and changes when another one takes its place.
+        Without them the labels are compared. */
+    std::function<juce::String (int row)> rowIdentity;
+    std::function<juce::String (int column)> columnIdentity;
+
     /** A group id per row (0 = none). Consecutive rows in the same non-zero
         group draw under one collapsible header, so an isolated bunch of
         effects reads as one block. Inputs are never grouped. */
