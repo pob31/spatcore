@@ -7,6 +7,7 @@
 #include "../dsp/OutputLevelDetector.h"
 #include "../dsp/WFSHighShelfFilter.h"
 #include "../dsp/WFSBiquadFilter.h"
+#include "../dsp/BlockGainRamp.h"
 #include "../dsp/DelayTargetSmoother.h"
 #include "../dsp/FrDiffusionModel.h"
 #include "../rt/AudioWorkgroupCoordinator.h"
@@ -61,6 +62,8 @@ public:
         // we know the sample rate.
         smootherDirect.resize(static_cast<size_t>(numInputs));
         smootherFR.resize(static_cast<size_t>(numInputs));
+        directGain.resize(static_cast<size_t>(numInputs));
+        frGain.resize(static_cast<size_t>(numInputs));
 
         // Diffusion jitter state (one per input): shared Max-prototype model,
         // see FrDiffusionModel.h. Keys are per (input, output) so every routing
@@ -144,7 +147,9 @@ public:
         // the current sample rate.
         const int windowSamples = juce::jmax(2, static_cast<int>(sampleRate * 0.010));
         for (auto& s : smootherDirect) s.prepare(windowSamples);
-        for (auto& s : smootherFR)     s.prepare(windowSamples);
+        for (auto& s : smootherFR)     s.prepare(windowSamples, DelayTargetSmoother::longestRamp(sampleRate));   // see InputBufferProcessor
+        for (auto& g : directGain)     g.prepare(maxBlockSize);
+        for (auto& g : frGain)         g.prepare(maxBlockSize);
         sampleCounter = 0;
 
         // Per-input noise stream keys: distinct per (input, output) so every
@@ -234,6 +239,13 @@ public:
         for (size_t i = 0; i < frDiffusionState.size(); ++i)
             FrDiffusion::resetState(frDiffusionState[i], frJitterKey[i]);
         std::fill(frLastLevel.begin(), frLastLevel.end(), 0.0f);
+
+        // Nothing to glide or fade from
+        for (auto& s : smootherDirect) s.reset();
+        for (auto& s : smootherFR)     s.reset();
+        for (auto& g : directGain)     g.reset();
+        for (auto& g : frGain)         g.reset();
+        sampleCounter = 0;
     }
 
     void setProcessingEnabled(bool enabled)
@@ -342,6 +354,10 @@ private:
         double processingTimeMsForAvg = 0.0;
         int processedBlockCount = 0;
         auto measurementStartTime = juce::Time::getMillisecondCounterHiRes();
+
+        // As in InputBufferProcessor: silence after sound would cost many times
+        // what sound does
+        const juce::ScopedNoDenormals noDenormals;
 
         // Audio workgroup membership: token lives on (and is destroyed on) this thread.
         juce::WorkgroupToken wgToken;
@@ -485,8 +501,23 @@ private:
                 smootherFR[inIdx].reset();
             frLastLevel[inIdx] = frLevelNow;
 
-            smootherDirect[inIdx].observe (directDelay, sampleCounter);
-            smootherFR[inIdx].observe     (frDelay,     sampleCounter);
+            directGain[inIdx].setTarget(sharedLevels[routingIndex]);
+            frGain[inIdx].setTarget(frLevelNow);
+            if (sampleCounter == 0)
+            {
+                directGain[inIdx].settle();
+                frGain[inIdx].settle();
+            }
+
+            // A tap that is closed forgets its past, as in InputBufferProcessor
+            if (directGain[inIdx].isClosed())
+                smootherDirect[inIdx].reset();
+            else
+                smootherDirect[inIdx].observe (directDelay, sampleCounter);
+            if (frGain[inIdx].isClosed())
+                smootherFR[inIdx].reset();
+            else
+                smootherFR[inIdx].observe (frDelay, sampleCounter);
         }
 
         // Pre-cache per-input filter state and gains outside the sample loop
@@ -498,23 +529,32 @@ private:
             auto& ic = inputCache[inIdx];
 
             ic = {};
-            ic.directLevel = sharedLevels[routingIndex];
-            ic.frLevel = (sharedFRLevels != nullptr) ? sharedFRLevels[routingIndex] : 0.0f;
+            ic.direct = ! directGain[inIdx].isClosed();
+            ic.fr = ! frGain[inIdx].isClosed();
 
             // Update HF filter gains once per block (not per sample)
-            if (ic.directLevel > 0.0f && sharedHFAttenuation != nullptr)
-                hfFilters[inChannel].setGainDb(sharedHFAttenuation[routingIndex]);
+            if (! ic.direct)
+                hfFilters[inIdx].reset();       // opens again without what was in it
+            else if (sharedHFAttenuation != nullptr)
+                hfFilters[inIdx].setGainDb(sharedHFAttenuation[routingIndex]);
 
-            if (ic.frLevel > 0.0f)
+            ic.frLowCutActive = ic.fr && frLowCutActiveFlags[inIdx].load(std::memory_order_relaxed);
+            ic.frHighShelfActive = ic.fr && frHighShelfActiveFlags[inIdx].load(std::memory_order_relaxed);
+            if (! ic.frLowCutActive)
+                frLowCutFilters[inIdx].reset();
+            if (! ic.frHighShelfActive)
+                frHighShelfFilters[inIdx].reset();
+
+            if (ic.fr)
             {
-                ic.frLowCutActive = frLowCutActiveFlags[inIdx].load(std::memory_order_relaxed);
-                ic.frHighShelfActive = frHighShelfActiveFlags[inIdx].load(std::memory_order_relaxed);
 
                 if (sharedFRHFAttenuation != nullptr)
                     frHFFilters[inIdx].setGainDb(sharedFRHFAttenuation[routingIndex]);
             }
             else
             {
+                frHFFilters[inIdx].reset();
+
                 // FR tap silent this block: advance the diffusion stream in one
                 // O(1) span so it stays phase-consistent with active streams.
                 FrDiffusion::advanceSpan(frDiffusionState[inIdx], frJitterKey[inIdx],
@@ -540,8 +580,8 @@ private:
                 size_t inIdx = static_cast<size_t>(inChannel);
                 auto& ic = inputCache[inIdx];
 
-                // Optimization: skip if both levels are zero
-                if (ic.directLevel == 0.0f && ic.frLevel == 0.0f)
+                // Optimization: skip if both are closed
+                if (! ic.direct && ! ic.fr)
                     continue;
 
                 // Get input sample
@@ -550,7 +590,7 @@ private:
                 // ==========================================
                 // Direct signal processing
                 // ==========================================
-                if (ic.directLevel > 0.0f)
+                if (ic.direct)
                 {
                     // Apply HF filter (air absorption) to input sample
                     float filteredSample = hfFilters[inChannel].processSample(inputSample);
@@ -570,7 +610,7 @@ private:
                     float fraction = exactWritePos - (int)exactWritePos;
 
                     // Apply level (multiplied by the teleport gain, = 1.0 outside a teleport)
-                    float contribution = filteredSample * ic.directLevel * smoothed.gain;
+                    float contribution = filteredSample * directGain[inIdx].next() * smoothed.gain;
 
                     // Write with linear interpolation
                     delayData[writePos1] += contribution * (1.0f - fraction);
@@ -580,7 +620,7 @@ private:
                 // ==========================================
                 // Floor Reflection signal processing
                 // ==========================================
-                if (ic.frLevel > 0.0f)
+                if (ic.fr)
                 {
                     // Apply FR filters to input sample (flags cached outside loop)
                     float frFilteredSample = inputSample;
@@ -616,7 +656,7 @@ private:
                     float fraction = exactWritePos - (int)exactWritePos;
 
                     // Apply FR level (multiplied by the teleport gain)
-                    float frContribution = frFilteredSample * ic.frLevel * smoothedFr.gain;
+                    float frContribution = frFilteredSample * frGain[inIdx].next() * smoothedFr.gain;
 
                     // Write to FR delay buffer with linear interpolation
                     frDelayData[writePos1] += frContribution * (1.0f - fraction);
@@ -646,8 +686,8 @@ private:
     // Per input, once per block: what the sample loop needs of it
     struct PerInputCache
     {
-        float directLevel = 0.0f;
-        float frLevel = 0.0f;
+        bool direct = false;    // the tap has something to add: open, or fading out
+        bool fr = false;
         bool frLowCutActive = false;
         bool frHighShelfActive = false;
     };
@@ -703,6 +743,11 @@ private:
     // Replaces the previous inert one-pole on delay targets.
     std::vector<DelayTargetSmoother> smootherDirect;
     std::vector<DelayTargetSmoother> smootherFR;
+
+    // Per-input gains, one direct and one FR: the shared levels change once per
+    // device block, the gain with every sample.
+    std::vector<BlockGainRamp> directGain;
+    std::vector<BlockGainRamp> frGain;
 
     // Monotonic sample counter, advanced once per block. Used as the time
     // axis for DelayTargetSmoother::observe() / smoothedAt().

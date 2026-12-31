@@ -155,14 +155,19 @@ public:
 
             // Apply params only while active, like the CPU setter (a disabled
             // filter's parameters stay frozen). Recalc happens only on change.
+            // One that is off has no past, or it would open with a burst of it.
             if (lcActive)
                 lc.setFrequency (p.lowCutFreq.load (std::memory_order_acquire));
+            else
+                lc.reset();
             if (hsActive)
             {
                 hs.setFrequency (p.highShelfFreq.load (std::memory_order_acquire));
                 hs.setGainDb (p.highShelfGain.load (std::memory_order_acquire));
                 hs.setSlope (p.highShelfSlope.load (std::memory_order_acquire));
             }
+            else
+                hs.reset();
 
             const float* src = (inputs != nullptr) ? inputs[in] : nullptr;
             float* dst = frInFlat + (size_t) in * (size_t) blockSize;
@@ -195,12 +200,16 @@ public:
 
         if (lcActive)
             lc.setFrequency (p.lowCutFreq.load (std::memory_order_acquire));
+        else
+            lc.reset();
         if (hsActive)
         {
             hs.setFrequency (p.highShelfFreq.load (std::memory_order_acquire));
             hs.setGainDb (p.highShelfGain.load (std::memory_order_acquire));
             hs.setSlope (p.highShelfSlope.load (std::memory_order_acquire));
         }
+        else
+            hs.reset();
 
         const float* src = (inputs != nullptr) ? inputs[in] : nullptr;
         float* dst = frInFlat + (size_t) in * (size_t) blockSize;

@@ -165,6 +165,14 @@ public:
 
     void setProcessingEnabled (bool enabled)   { processingEnabledFlag = enabled; }
 
+    /** As InputBufferAlgorithm::clearHistory(). */
+    void clearHistory()
+    {
+        const juce::SpinLock::ScopedLockType lock (procLock);
+        if (ready.load (std::memory_order_acquire) && backend != nullptr)
+            pipeline.restart ([this] { backend->reset(); });
+    }
+
     // === Level metering (host-side; mirrors the CPU algorithm interface) ===
     void  setOutputMeteringEnabled (bool enabled) noexcept { meters.setOutputMeteringEnabled (enabled); }
     float getShortPeakLevelDb (size_t i) const noexcept { return meters.getShortPeakLevelDb (i); }

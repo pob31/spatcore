@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 
+#include <juce_audio_basics/juce_audio_basics.h>
 #include "RealtimeThreadUtil.h"
 #include "AudioWorkgroupCoordinator.h"
 
@@ -162,6 +163,9 @@ private:
         // Place this worker on a performance core (macOS); no-op elsewhere.
         if (realtimePeriodMs > 0.0)
             setCurrentThreadRealtimeAudio (realtimePeriodMs, realtimeComputationMs);
+
+        // Every item is audio. The calling thread sets its own.
+        const juce::ScopedNoDenormals noDenormals;
 
         // Workgroup membership: token lives on (and is destroyed on) this thread.
         juce::WorkgroupToken wgToken;

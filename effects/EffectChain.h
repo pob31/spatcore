@@ -137,9 +137,15 @@ public:
 
         if (! primed || params.revision != lastRevision)
         {
+            const bool first = ! primed;
             applyParams (params);
             primed = true;
             lastRevision = params.revision;
+
+            // The first settings a chain gets are how it starts, not a change
+            // to fade to: a muted channel was heard for 45 ms at every start
+            if (first)
+                reset();
         }
 
         int offset = 0;

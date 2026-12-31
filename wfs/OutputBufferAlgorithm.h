@@ -49,6 +49,8 @@ public:
 private:
     void run() override
     {
+        const juce::ScopedNoDenormals noDenormals;
+
         while (!threadShouldExit())
         {
             if (samplesAvailable.load(std::memory_order_acquire) < processingBlockSize)
@@ -120,6 +122,8 @@ public:
 private:
     void run() override
     {
+        const juce::ScopedNoDenormals noDenormals;
+
         while (!threadShouldExit())
         {
             bool didWork = false;
@@ -195,6 +199,7 @@ public:
         storedNumInputs = numInputs;
         storedNumOutputs = numOutputs;
         cachedSampleRate = sampleRate;
+        cachedBlockSize = blockSize;
 
         // Create Live Source level detectors (one per input channel)
         lsDetectors.clear();
@@ -263,9 +268,42 @@ public:
         outputMeteringThread->startThread(juce::Thread::Priority::normal);
     }
 
+    /** As InputBufferAlgorithm::clearHistory(). */
+    void clearHistory()
+    {
+        if (outputMeteringThread)
+            outputMeteringThread->stopThread(1000);
+        if (inputAnalysisThread)
+            inputAnalysisThread->stopThread(1000);
+        for (auto& processor : outputProcessors)
+            processor->stopThread(1000);
+
+        for (auto& buf : sharedInputBuffers)
+            buf->reset();
+        alignment.prepare((int)outputProcessors.size(), cachedBlockSize);
+
+        for (auto& processor : outputProcessors)
+        {
+            processor->reset();
+            processor->setSharedInputBuffers(sharedInputBuffers);
+            processor->primeOutputs(WorkerAlignment::headStart(cachedBlockSize));
+            spatcore::rt::startAudioThread (*processor, juce::Thread::RealtimeOptions{}
+                                                .withApproximateAudioProcessingTime (cachedBlockSize, cachedSampleRate));
+        }
+
+        if (inputAnalysisThread)
+        {
+            inputAnalysisThread->prepare(sharedInputBuffers, lsDetectors, cachedBlockSize);
+            inputAnalysisThread->startThread(juce::Thread::Priority::normal);
+        }
+        if (outputMeteringThread)
+            outputMeteringThread->startThread(juce::Thread::Priority::normal);
+    }
+
     void reprepare(double sampleRate, int blockSize, bool processingEnabled)
     {
         cachedSampleRate = sampleRate;
+        cachedBlockSize = blockSize;
 
         // Stop threads first
         if (outputMeteringThread)
@@ -575,6 +613,7 @@ private:
     int storedNumInputs = 0;
     int storedNumOutputs = 0;
     double cachedSampleRate = 48000.0;
+    int cachedBlockSize = 512;
     AudioWorkgroupCoordinator* workgroupCoordinator = nullptr;
 
     WorkerAlignment alignment;

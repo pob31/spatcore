@@ -194,6 +194,10 @@ public:
         tonight's show. */
     static constexpr double kBackoffForgetFactor = 4.0;
 
+    /** This many times the ceiling (12 dB) trips at once: nothing but a loop
+        gets there. */
+    static constexpr float kAtOnceFactor = 4.0f;
+
     /** How long a hot return may hold a release off: this many release times of
         calm, fully attenuated feed, after which the feed decides alone. Without
         a bound, a channel that is merely loud - and has no loop at all - loses
@@ -395,7 +399,10 @@ public:
             armedSeconds = 0.0;
             timerSeconds += dt;
 
-            if (timerSeconds >= tripSeconds)
+            // Far above it, at once. A click or a drum hit going round a loop is
+            // over the ceiling for one block of every turn, each time louder,
+            // and never held it for the whole trip time.
+            if (timerSeconds >= tripSeconds || ! (feedPeak <= ceilingLinear * kAtOnceFactor))
                 trip();
 
             return;

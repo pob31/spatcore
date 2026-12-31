@@ -47,6 +47,7 @@ public:
         // Store for output metering
         cachedNumOutputs = numOutputs;
         cachedSampleRate = sampleRate;
+        cachedBlockSize = blockSize;
 
         // Create input-based processors (one thread per input channel)
         for (int i = 0; i < numInputs; ++i)
@@ -87,9 +88,31 @@ public:
         }
     }
 
+    /** Processing has stopped: forget what the delay lines and rings hold, or
+        the next start plays it, however long ago it was. Owner's thread, with
+        the audio callback held out. The filters keep their settings, which
+        prepare() would put back to their defaults. */
+    void clearHistory()
+    {
+        for (auto& processor : inputProcessors)
+            processor->stopThread(1000);
+
+        alignment.prepare((int)inputProcessors.size(), cachedBlockSize);
+        inputPushed.assign(inputProcessors.size(), {});
+
+        for (auto& processor : inputProcessors)
+        {
+            processor->reset();
+            processor->primeOutputs(WorkerAlignment::headStart(cachedBlockSize));
+            spatcore::rt::startAudioThread (*processor, juce::Thread::RealtimeOptions{}
+                                                .withApproximateAudioProcessingTime (cachedBlockSize, cachedSampleRate));
+        }
+    }
+
     void reprepare(double sampleRate, int blockSize, bool processingEnabled)
     {
         cachedSampleRate = sampleRate;
+        cachedBlockSize = blockSize;
 
         // Stop threads first
         for (auto& processor : inputProcessors)
@@ -358,6 +381,7 @@ private:
     std::vector<Pushed> inputPushed;       // per input; audio callback only
     juce::AudioBuffer<float> tempBuffer;   // audio callback only
     double cachedSampleRate = 48000.0;
+    int cachedBlockSize = 512;
     AudioWorkgroupCoordinator* workgroupCoordinator = nullptr;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(InputBufferAlgorithm)

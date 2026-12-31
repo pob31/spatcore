@@ -72,6 +72,8 @@ public:
         if (shape != newShape || freq != newFreq || gainDb != newGainDb
             || q != newQ || slope != newSlope)
         {
+            if (shape == 0)
+                reset();        // as in OutputEQBiquadFilter
             shape   = newShape;
             freq    = newFreq;
             gainDb  = newGainDb;
@@ -123,7 +125,8 @@ public:
         gainDb = std::max (-24.0f, std::min (gainDb, 24.0f));
         shape  = std::max (0, std::min (shape, 6));
 
-        const double freq = freqHz;
+        // Not above half the sample rate, as in OutputEQBiquadFilter
+        const double freq = sampleRate > 0.0 ? std::min (static_cast<double> (freqHz), 0.46 * sampleRate) : freqHz;
 
         double b0 = 1.0, b1 = 0.0, b2 = 0.0;
         double a1 = 0.0, a2 = 0.0;

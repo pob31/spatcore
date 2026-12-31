@@ -167,6 +167,8 @@ public:
 private:
     void run() override
     {
+        const juce::ScopedNoDenormals noDenormals;     // a shelf per source and node, silent most of the time
+
         // Audio workgroup membership: token lives on (and is destroyed on) this thread.
         juce::WorkgroupToken wgToken;
         uint32_t wgSeenGeneration = 0;
