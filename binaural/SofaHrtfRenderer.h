@@ -344,10 +344,12 @@ public:
         src.fdlPos = src.fdlPos + 1 < maxPartitions ? src.fdlPos + 1 : 0;
     }
 
+    /** Of a longer response, this much is played. */
+    static constexpr int kMaxHrirTaps = 4096;
+
 private:
     static constexpr float kSpeedOfSound = 343.0f;
     static constexpr float kAirShelfDbPerMeter = -0.3f;
-    static constexpr int kMaxHrirTaps = 4096;
 
     struct EarState
     {

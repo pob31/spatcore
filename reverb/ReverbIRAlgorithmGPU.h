@@ -227,12 +227,9 @@ private:
 
         const double srcRate = cachedIRSampleRate > 0.0 ? cachedIRSampleRate : sampleRate;
 
-        const int startSample = juce::jlimit (0, totalSamples - 1,
-                                              (int) (irTrimMs * 0.001 * srcRate));
-        int numToUse = totalSamples - startSample;
-        if (irLengthSec > 0.0f)
-            numToUse = juce::jmin (numToUse, (int) (irLengthSec * srcRate));
-        numToUse = juce::jmax (1, numToUse);
+        const auto part = partToPlay (totalSamples, srcRate, irTrimMs, irLengthSec);
+        const int startSample = part.getStart();
+        const int numToUse = part.getLength();
 
         // Mono source (channel 0, matching the CPU per-node mono convolution).
         const float* src = cachedIRBuffer.getReadPointer (0, startSample);

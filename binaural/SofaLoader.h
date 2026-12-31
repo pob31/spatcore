@@ -3,6 +3,7 @@
 #include "HrirSet.h"
 #include <juce_core/juce_core.h>
 #include <mysofa.h>
+#include <algorithm>
 #include <vector>
 #include <memory>
 #include <cmath>
@@ -83,6 +84,19 @@ inline LoadResult loadSofaFile (const juce::File& file, double targetSampleRate)
         return result;
     }
 
+    // The file's own table of ear delays (Data.Delay), which mysofa hands back as
+    // it stands: in samples, resampled with the responses. A table that puts the
+    // ears further apart than any head does is not in samples, or is broken:
+    // left out, the delays in the responses themselves are still there.
+    const auto& hrtf = *easy->hrtf;
+    const double tableRate = hrtf.DataSamplingRate.values != nullptr && hrtf.DataSamplingRate.values[0] > 0.0f
+                                 ? (double) hrtf.DataSamplingRate.values[0] : targetSampleRate;
+    bool useDelayTable = hrtf.DataDelay.values != nullptr;
+    if (useDelayTable)
+        for (unsigned int i = 0; i + 1 < hrtf.DataDelay.elements; i += 2)
+            if (! (std::fabs (hrtf.DataDelay.values[i] - hrtf.DataDelay.values[i + 1]) / tableRate <= 0.003))
+                useDelayTable = false;
+
     auto db = std::make_shared<HrirDatabase>();
     db->sampleRate = targetSampleRate;
     db->hrirLength = filterLength;
@@ -150,8 +164,10 @@ inline LoadResult loadSofaFile (const juce::File& file, double targetSampleRate)
             float x, y, z;
             directionToSofaCartesian (azRad, elRad, 1.0f, x, y, z);
 
-            float delayL = 0.0f, delayR = 0.0f;   // seconds (float easy API)
+            float delayL = 0.0f, delayR = 0.0f;   // samples, as in the table
             mysofa_getfilter_float (easy, x, y, z, irL.data(), irR.data(), &delayL, &delayR);
+            if (! useDelayTable)
+                delayL = delayR = 0.0f;
 
             const float peakL = peakAbs (irL.data());
             const float peakR = peakAbs (irR.data());
@@ -173,8 +189,8 @@ inline LoadResult loadSofaFile (const juce::File& file, double targetSampleRate)
             stripL = juce::jlimit (0, filterLength - 1, stripL);
             stripR = juce::jlimit (0, filterLength - 1, stripR);
 
-            const double totalL = (double) delayL + (double) stripL / targetSampleRate;
-            const double totalR = (double) delayR + (double) stripR / targetSampleRate;
+            const double totalL = (double) delayL / tableRate + (double) stripL / targetSampleRate;
+            const double totalR = (double) delayR / tableRate + (double) stripR / targetSampleRate;
             const double common = std::min (totalL, totalR);
 
             db->relDelaySec[(size_t) db->delayIndex (az, el, 0)] = (float) (totalL - common);
@@ -190,11 +206,25 @@ inline LoadResult loadSofaFile (const juce::File& file, double targetSampleRate)
         }
     }
 
+    const bool tableLeftOut = hrtf.DataDelay.values != nullptr && ! useDelayTable;
     mysofa_close (easy);
+
+    // An empty or damaged measurement makes the whole set infinite where it is
+    // brought to one level, and a renderer that has played NaN keeps it.
+    const auto allFinite = [] (const std::vector<float>& values)
+    {
+        return std::all_of (values.begin(), values.end(), [] (float v) { return std::isfinite (v); });
+    };
+    if (! allFinite (db->hrirs) || ! allFinite (db->relDelaySec))
+    {
+        result.status = "SOFA file with empty or damaged measurements: " + file.getFileName();
+        return result;
+    }
 
     result.database = db;
     result.status = file.getFileName() + " — " + juce::String (filterLength) + " taps @ "
-                  + juce::String (targetSampleRate / 1000.0, 1) + " kHz";
+                  + juce::String (targetSampleRate / 1000.0, 1) + " kHz"
+                  + (tableLeftOut ? " (its delay table is out of range: not used)" : "");
     return result;
 }
 

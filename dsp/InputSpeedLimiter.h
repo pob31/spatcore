@@ -83,6 +83,15 @@ public:
             state.initialized = true;
         }
 
+        // A place given by anything but the drag that drew the path - a cue, a
+        // recall, a typed value - is where the source is wanted now: what is left
+        // of the path is not walked first. The end of a drag can come after the
+        // recording stopped, so it is known by its place.
+        if (! state.isRecording
+            && (x != state.targetX || y != state.targetY || z != state.targetZ)
+            && ! (isNear (x, state.drawnTo.x) && isNear (y, state.drawnTo.y)))
+            clearWaypoints (inputIndex);
+
         state.targetX = x;
         state.targetY = y;
         state.targetZ = z;
@@ -119,86 +128,85 @@ public:
 
             if (!state.active)
             {
-                // Speed limit disabled - pass through target directly
+                // Speed limit disabled - pass through target directly. The source
+                // is there: it does not walk an old path when the limit comes back.
                 state.currentX = state.targetX;
                 state.currentY = state.targetY;
                 state.currentZ = state.targetZ;
+                if (state.waypointCount > 0 && ! state.isRecording)
+                {
+                    juce::SpinLock::ScopedLockType lock (*state.waypointLock);
+                    state.waypointHead = state.waypointTail = state.waypointCount = 0;
+                }
                 continue;
             }
 
-            // Determine movement target: waypoint (if path mode) or final target
-            float moveTargetX = state.targetX;
-            float moveTargetY = state.targetY;
-            float moveTargetZ = state.targetZ;
-            bool usingWaypoint = false;
+            // Maximum distance we can travel this frame
+            float maxStep = state.maxSpeed * deltaTime;
 
+            // Path mode: along the waypoints first, at constant speed, as many of
+            // them as this tick's step reaches. One waypoint a tick was half the
+            // speed of the hand that drew them, with a stop at each.
+            // During the recording too, so the movement starts immediately, but only
+            // after the first input since path mode was switched on.
             if (state.pathModeEnabled && !state.pathModeAwaitingFirstInput)
             {
-                // Path mode: check if we have waypoints to follow
-                // Follow waypoints even during recording so movement starts immediately
-                // Only follow after first input post-enable (pathModeAwaitingFirstInput cleared)
                 juce::SpinLock::ScopedLockType lock (*state.waypointLock);
-                if (state.waypointCount > 0)
+                bool stepUsedUp = false;
+                while (state.waypointCount > 0 && ! stepUsedUp)
                 {
-                    // Use next waypoint as intermediate target
+                    anyMoving = true;
                     const auto& wp = state.waypointBuffer[state.waypointTail];
-                    moveTargetX = wp.x;
-                    moveTargetY = wp.y;
-                    moveTargetZ = wp.z;
-                    usingWaypoint = true;
+                    const float toX = wp.x - state.currentX;
+                    const float toY = wp.y - state.currentY;
+                    const float toZ = wp.z - state.currentZ;
+                    const float away = std::sqrt (toX * toX + toY * toY + toZ * toZ);
+                    if (away > maxStep)
+                    {
+                        state.currentX += toX / away * maxStep;
+                        state.currentY += toY / away * maxStep;
+                        state.currentZ += toZ / away * maxStep;
+                        stepUsedUp = true;
+                    }
+                    else
+                    {
+                        state.currentX = wp.x;
+                        state.currentY = wp.y;
+                        state.currentZ = wp.z;
+                        maxStep -= away;
+                        state.waypointTail = (state.waypointTail + 1) % maxWaypoints;
+                        state.waypointCount--;
+                    }
                 }
+                if (stepUsedUp)
+                    continue;
             }
 
-            // Calculate vector from current to movement target
-            float dx = moveTargetX - state.currentX;
-            float dy = moveTargetY - state.currentY;
-            float dz = moveTargetZ - state.currentZ;
+            // Then to the final target, with what is left of the step
+            float dx = state.targetX - state.currentX;
+            float dy = state.targetY - state.currentY;
+            float dz = state.targetZ - state.currentZ;
             float distance = std::sqrt (dx * dx + dy * dy + dz * dz);
 
             // Snap threshold - close enough to target
             constexpr float snapThreshold = 0.001f;
             if (distance < snapThreshold)
             {
-                state.currentX = moveTargetX;
-                state.currentY = moveTargetY;
-                state.currentZ = moveTargetZ;
-
-                // If we reached a waypoint, advance to next
-                if (usingWaypoint)
-                {
-                    juce::SpinLock::ScopedLockType lock (*state.waypointLock);
-                    if (state.waypointCount > 0)
-                    {
-                        state.waypointTail = (state.waypointTail + 1) % maxWaypoints;
-                        state.waypointCount--;
-                        anyMoving = true;  // More waypoints to follow
-                    }
-                }
+                state.currentX = state.targetX;
+                state.currentY = state.targetY;
+                state.currentZ = state.targetZ;
                 continue;
             }
 
             // Mark that we're still moving
             anyMoving = true;
+            if (maxStep <= 0.0f)
+                continue;
 
-            // Maximum distance we can travel this frame
-            float maxStep = state.maxSpeed * deltaTime;
-
-            float step;
-            if (usingWaypoint)
-            {
-                // Following waypoints: use constant speed for smooth path following
-                // No deceleration between waypoints - just move at max speed
-                step = std::min (maxStep, distance);
-            }
-            else
-            {
-                // Approaching final target: use tanh smoothing for natural deceleration
-                // tanh(x) approaches 1.0 when x is large, approaches x when x is small
-                // This gives: full speed when far, gradual slowdown when near
-                float normalizedDist = distance / maxStep;
-                step = maxStep * std::tanh (normalizedDist);
-                step = std::min (step, distance);
-            }
+            // tanh smoothing for natural deceleration:
+            // tanh(x) approaches 1.0 when x is large, approaches x when x is small
+            // This gives: full speed when far, gradual slowdown when near
+            const float step = std::min (maxStep * std::tanh (distance / maxStep), distance);
 
             // Apply step in direction of target
             float invDist = 1.0f / distance;
@@ -255,6 +263,10 @@ public:
         const auto& state = states[static_cast<size_t> (inputIndex)];
         if (!state.active || !state.initialized)
             return false;
+
+        // On a drawn path, which may cross the target or end where it began
+        if (state.pathModeEnabled && ! state.pathModeAwaitingFirstInput && getWaypointCount (inputIndex) > 0)
+            return true;
 
         float dx = state.targetX - state.currentX;
         float dy = state.targetY - state.currentY;
@@ -316,6 +328,7 @@ public:
         }
 
         state.isRecording = true;
+        state.drawnTo = { state.targetX, state.targetY, state.targetZ };
         state.lastWaypointTime = 0;
         state.pathModeAwaitingFirstInput = false;  // First input received
     }
@@ -340,6 +353,8 @@ public:
 
         if (!state.isRecording)
             return false;
+
+        state.drawnTo = { x, y, z };        // also the points the rate limit drops
 
         // Rate-limit waypoint capture
         juce::int64 now = juce::Time::currentTimeMillis();
@@ -403,6 +418,8 @@ public:
 
 private:
     //==========================================================================
+    static bool isNear (float a, float b) noexcept { return std::abs (a - b) < 0.0005f; }
+
     static constexpr size_t maxWaypoints = 100;
 
     struct InputState
@@ -435,6 +452,7 @@ private:
         bool isRecording = false;
         bool pathModeAwaitingFirstInput = false;  // True until first input after path mode enabled
         juce::int64 lastWaypointTime = 0;
+        Waypoint drawnTo {};            // the last place of the drag, in the queue or not
 
         // Thread safety for waypoint queue
         std::unique_ptr<juce::SpinLock> waypointLock = std::make_unique<juce::SpinLock>();

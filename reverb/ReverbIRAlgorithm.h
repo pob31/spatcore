@@ -186,19 +186,9 @@ private:
         if (cachedIRBuffer.getNumSamples() == 0)
             return;
 
-        // Trim: skip N ms from start of IR
-        int trimSamples = static_cast<int> (irTrimMs * 0.001f * cachedIRSampleRate);
-        int startSample = juce::jmin (trimSamples, cachedIRBuffer.getNumSamples());
-        int remaining = cachedIRBuffer.getNumSamples() - startSample;
-
-        // Length: limit to N seconds
-        int maxLenSamples = (irLengthSec > 0.0f)
-            ? static_cast<int> (irLengthSec * cachedIRSampleRate)
-            : remaining;
-        int numToUse = juce::jmin (remaining, maxLenSamples);
-
-        if (numToUse <= 0)
-            return;
+        const auto part = partToPlay (cachedIRBuffer.getNumSamples(), cachedIRSampleRate, irTrimMs, irLengthSec);
+        const int startSample = part.getStart();
+        const int numToUse = part.getLength();
 
         // Side by side, as the nodes are processed: the engine's thread waits for it
         const auto load = [&] (int n)

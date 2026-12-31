@@ -155,6 +155,7 @@
 #include "spatcore/gpu/GpuHostWorkPool.h"
 #include "spatcore/rt/AudioParallelFor.h"
 #include "spatcore/dsp/DelayTargetSmoother.h"
+#include "spatcore/dsp/InputSpeedLimiter.h"
 #include "spatcore/wfs/InputBufferAlgorithm.h"
 #include "spatcore/wfs/OutputBufferAlgorithm.h"
 #include "spatcore/dsp/OnePoleSmoother.h"
@@ -17742,6 +17743,76 @@ static void testStereoConfigChangeStability()
     checkStereoReconstruction (d, 256, 888);
 }
 
+/*  A drawn path (InputSpeedLimiter's path mode): followed as fast as the hand
+    drew it when the limit allows it - one point a tick was half of that - and
+    given up when the source is wanted somewhere else. */
+static void testDrawnPath()
+{
+    spatcore::dsp::InputSpeedLimiter limiter;
+    limiter.resize (1);
+    const auto x = [&limiter] { float px = 0, py = 0, pz = 0; limiter.getPosition (0, px, py, pz); return px; };
+    float hand = 0.0f;
+    const auto draw = [&] (float limit, int points)
+    {
+        limiter.setTargetPosition (0, hand, 0.0f, 0.0f);
+        limiter.setSpeedLimit (0, true, limit);
+        limiter.setPathModeEnabled (0, true);
+        limiter.startRecording (0);
+        for (int i = 0; i < points; ++i)
+        {
+            juce::Thread::sleep (21);       // the points are taken 20 ms apart, of the real time
+            hand += 0.02f;
+            limiter.addWaypoint (0, hand, 0.0f, 0.0f);
+            limiter.setTargetPosition (0, hand, 0.0f, 0.0f);
+            limiter.process (0.02f);
+        }
+        limiter.stopRecording (0);
+        limiter.setTargetPosition (0, hand, 0.0f, 0.0f);
+    };
+
+    // 1 m/s, far under the limit of 20
+    draw (20.0f, 25);
+    CHECK (hand - x() < 0.03f);
+
+    // Slower than the hand: points are left when it stops, and it goes on along them
+    const float from = x();
+    draw (0.2f, 25);
+    CHECK (limiter.getWaypointCount (0) > 10 && limiter.isInputMoving (0));
+    limiter.process (0.02f);
+    CHECK (x() > from && limiter.getWaypointCount (0) > 10);
+
+    // A cue puts it elsewhere: there at once, not along the rest of the path first
+    const float here = x();
+    limiter.setTargetPosition (0, -1.0f, 0.0f, 0.0f);
+    limiter.process (0.02f);
+    CHECK (limiter.getWaypointCount (0) == 0 && x() < here);
+
+    // The limit off lets it arrive; on again, it stays there
+    hand = 0.0f;
+    draw (0.2f, 15);
+    limiter.setSpeedLimit (0, false, 0.2f);
+    limiter.process (0.02f);
+    CHECK (std::abs (x() - hand) < 1.0e-6f);
+    limiter.setSpeedLimit (0, true, 0.2f);
+    limiter.process (0.02f);
+    CHECK (std::abs (x() - hand) < 1.0e-6f && ! limiter.isAnyInputMoving());
+}
+
+/*  What of an IR file is played for a trim and a length. A trim at the end of the
+    file left nothing, which kept the old response or none, or one sample, which
+    gives back what goes in. */
+static void testPartOfAnImpulseResponse()
+{
+    using Ir = spatcore::reverb::ReverbIRAlgorithmBase;
+    const auto is = [] (juce::Range<int> part, int start, int length) { return part.getStart() == start && part.getLength() == length; };
+    CHECK (is (Ir::partToPlay (48000, 48000.0, 0.0f, 0.0f), 0, 48000));
+    CHECK (is (Ir::partToPlay (48000, 48000.0, 250.0f, 0.5f), 12000, 24000));
+    CHECK (is (Ir::partToPlay (48000, 48000.0, 1000.0f, 6.0f), 43200, 4800));       // its last tenth of a second
+    CHECK (is (Ir::partToPlay (48000, 48000.0, 30000.0f, 0.0f), 43200, 4800));
+    CHECK (is (Ir::partToPlay (1000, 48000.0, 500.0f, 1.0f), 0, 1000));             // shorter than that: all of it
+    CHECK (is (Ir::partToPlay (48000, 48000.0, 0.0f, 0.001f), 0, 4800));
+}
+
 /*  The typed-value readers: each form a field shows must read back as the
     value it shows, and a text with no number must read as nothing (a word
     typed by mistake must not become 0 - full level on an attenuation). The
@@ -17765,6 +17836,18 @@ static void testTypedValueReaders()
     CHECK (is (typed::number (juce::String::fromUTF8 ("\xe2\x88\x92" "6 dB")), -6.0f));   // Unicode minus
     CHECK (! typed::number ("abc").has_value());
     CHECK (! typed::number ("").has_value());
+
+    // A minus with a space after it, and the dashes a text editor makes of one:
+    // read as 12, a level went to the loudest it can be
+    CHECK (is (typed::number ("- 12"), -12.0f));
+    CHECK (is (typed::number ("-  .5 dB"), -0.5f));
+    CHECK (is (typed::number (juce::String::fromUTF8 ("\xe2\x80\x93" "12")), -12.0f));      // en dash
+    CHECK (is (typed::number (juce::String::fromUTF8 ("\xe2\x80\x94" " 12")), -12.0f));     // em dash
+    CHECK (is (typed::number ("2 - 3"), 2.0f));
+    CHECK (is (typed::number ("10-20"), 10.0f));
+    CHECK (is (typed::number ("--12"), -12.0f));
+    CHECK (! typed::number ("-.").has_value());
+    CHECK (! typed::number ("- ").has_value());
 
     // duration(): units, the bare number after a unit, the clock form
     CHECK (is (typed::duration ("90"), 90.0f));
@@ -18022,6 +18105,8 @@ int main()
         testStructuralHrtfItdAndDc();
         testStructuralHrtfRotationContinuity();
         testTypedValueReaders();
+        testDrawnPath();
+        testPartOfAnImpulseResponse();
         testTrackingPositionFilterRefusesNonFinite();
         testNetworkJsonNestingScan();
         testMcpRequestGuards();
