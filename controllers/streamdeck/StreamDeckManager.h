@@ -595,6 +595,9 @@ private:
     {
         DBG ("StreamDeckManager: connection " + juce::String (connected ? "established" : "lost"));
 
+        // What was held when it went is not told to be let go
+        std::fill (std::begin (dialPressed), std::end (dialPressed), false);
+
         if (connected)
         {
             device.setBrightness (getConnectBrightness ? getConnectBrightness() : 100);
