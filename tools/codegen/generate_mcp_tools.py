@@ -111,6 +111,9 @@ SUB_INDEX_RULES: list = []
 # describes the OSC address; an app whose MCP path has no ramper should say
 # False rather than promise interpolation it will not perform.
 GLOBAL_ROWS_IN_CHANNEL_CSVS: list = []
+
+# The file the app's configuration came from, for hash_inputs().
+CONFIG_SOURCE: Path | None = None
 EMIT_TRANSITION_SECONDS: bool = True
 
 # Compiled in configure() from COORDINATE_SECTION_SUFFIXES.
@@ -134,6 +137,8 @@ def configure(config: Any) -> None:
     # ADM axis. Absent means "no such rows", which is what every config said
     # before this existed.
     g["SUB_INDEX_RULES"] = getattr(config, "SUB_INDEX_RULES", [])
+    source = getattr(config, "__file__", None)
+    g["CONFIG_SOURCE"] = Path(source) if source else None
     g["GLOBAL_ROWS_IN_CHANNEL_CSVS"] = getattr(
         config, "GLOBAL_ROWS_IN_CHANNEL_CSVS", [])
     g["EMIT_TRANSITION_SECONDS"] = getattr(config, "EMIT_TRANSITION_SECONDS", True)
@@ -1297,6 +1302,10 @@ def hash_inputs(csv_dir: Path, override_files: list[Path]) -> str:
     if generator_source.exists():
         h.update(b"__generator__")
         h.update(_normalized_bytes(generator_source))
+    # And the app's vocabulary, for the same reason.
+    if CONFIG_SOURCE is not None and CONFIG_SOURCE.exists():
+        h.update(b"__config__")
+        h.update(_normalized_bytes(CONFIG_SOURCE))
     return h.hexdigest()
 
 

@@ -104,6 +104,17 @@ public:
 
     int size() const noexcept { return static_cast<int> (tools.size()); }
 
+    /** Puts another handler in the place of each one `wrap` returns one for:
+        what an app wants looked at before a family of tools runs. After the
+        registration, before the server starts. */
+    template <typename Wrap>
+    void wrapHandlers (Wrap&& wrap)
+    {
+        for (auto& tool : tools)
+            if (auto wrapped = wrap (std::as_const (tool)))
+                tool.handler = std::move (wrapped);
+    }
+
 private:
     std::vector<ToolDescriptor> tools;
 
