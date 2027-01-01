@@ -130,8 +130,13 @@ XmlPersistence::BackupResult XmlPersistence::backUpFile (const juce::File& file,
     if (backupFile.exists())
         backupFile = backupFile.getNonexistentSibling (true);
 
-    if (! file.copyFileTo (backupFile))
+    // The size too: on Linux JUCE does not notice a write that failed, and a full
+    // disk left empty copies that counted as backups.
+    if (! file.copyFileTo (backupFile) || backupFile.getSize() != file.getSize())
+    {
+        backupFile.deleteFile();
         return {};
+    }
 
     return { true, backupFile };
 }
