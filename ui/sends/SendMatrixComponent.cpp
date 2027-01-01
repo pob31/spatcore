@@ -78,6 +78,12 @@ juce::String SendMatrixComponent::columnLabelOf (int column) const
     return config.columnLabel ? config.columnLabel (column) : juce::String (column + 1);
 }
 
+juce::String SendMatrixComponent::identityOf (juce::Point<int> cell) const
+{
+    return (config.rowIdentity ? config.rowIdentity (cell.y) : rowLabelOf (cell.y)) + "\n"
+         + (config.columnIdentity ? config.columnIdentity (cell.x) : columnLabelOf (cell.x));
+}
+
 int SendMatrixComponent::groupOf (int row) const
 {
     return config.rowGroup ? juce::jmax (0, config.rowGroup (row)) : 0;
@@ -177,8 +183,14 @@ void SendMatrixComponent::refresh()
     // for another cell.
     if (cellEditor != nullptr
         && (editedCell.x >= numColumns || editedCell.y >= numRows
-            || rowLabelOf (editedCell.y) + "\n" + columnLabelOf (editedCell.x) != editedCellName))
+            || identityOf (editedCell) != editedCellIdentity))
+    {
+        const bool typedIn = cellEditor->getText() != editorOpenedWith;
         endCellEdit (false);
+        chooseCellFirst = true;
+        if (typedIn && onStatusMessage)
+            onStatusMessage (tr ("sends.fieldClosed"));
+    }
 
     updateScrollBars();
     repaint();
@@ -672,7 +684,8 @@ void SendMatrixComponent::beginCellEdit (juce::Point<int> cell)
     scrollToMakeVisible (cell);
     selectedCell = cell;
     editedCell = cell;
-    editedCellName = rowLabelOf (cell.y) + "\n" + columnLabelOf (cell.x);
+    editedCellIdentity = identityOf (cell);
+    chooseCellFirst = false;
     editorOpenedWith = juce::String (levelOf (cell.y, cell.x), 1);
 
     const auto pal = palette();
@@ -718,6 +731,10 @@ void SendMatrixComponent::endCellEdit (bool applyTypedLevel)
     {
         grabKeyboardFocus();
         keyboardNavigationActive = true;    // the arrows go on from this cell
+
+        // The Enter that closed it may still be down, or come twice
+        enterIgnoredUntilMs = juce::Time::getMillisecondCounter() + kEnterAfterFieldMs;
+        switchKeyHeld = juce::KeyPress::isKeyCurrentlyDown (juce::KeyPress::returnKey);
     }
     repaint();
 
@@ -789,6 +806,7 @@ void SendMatrixComponent::mouseDown (const juce::MouseEvent& e)
     dragMoved = false;
 
     selectedCell = cell;
+    chooseCellFirst = false;
     keyboardNavigationActive = true;
 }
 
@@ -898,10 +916,39 @@ void SendMatrixComponent::scrollBarMoved (juce::ScrollBar* bar, double newRangeS
     repaint();
 }
 
+bool SendMatrixComponent::keyStateChanged (bool)
+{
+    if (switchKeyHeld
+        && ! juce::KeyPress::isKeyCurrentlyDown (juce::KeyPress::returnKey)
+        && ! juce::KeyPress::isKeyCurrentlyDown (juce::KeyPress::spaceKey))
+        switchKeyHeld = false;
+    return false;
+}
+
 bool SendMatrixComponent::keyPressed (const juce::KeyPress& key)
 {
     if (numRows <= 0 || numColumns <= 0)
         return false;
+
+    const bool enter = key == juce::KeyPress::returnKey;
+    const bool switches = enter || key == juce::KeyPress::spaceKey;
+    const auto character = key.getTextCharacter();
+    if (chooseCellFirst && (switches || character == '+' || character == '=' || character == '-'))
+        return true;
+    if (switches && switchKeyHeld)
+        return true;
+    if (enter && enterIgnoredUntilMs != 0)
+    {
+        const auto now = juce::Time::getMillisecondCounter();
+        if (static_cast<juce::int32> (enterIgnoredUntilMs - now) > 0)
+        {
+            enterIgnoredUntilMs = now + kEnterAfterFieldMs;
+            return true;
+        }
+        enterIgnoredUntilMs = 0;
+    }
+    if (switches)
+        switchKeyHeld = juce::KeyPress::isKeyCurrentlyDown (key.getKeyCode());
 
     const bool arrow = key == juce::KeyPress::leftKey || key == juce::KeyPress::rightKey
                     || key == juce::KeyPress::upKey   || key == juce::KeyPress::downKey;
@@ -953,6 +1000,7 @@ void SendMatrixComponent::setSelectedCell (juce::Point<int> cell)
     cell.y = juce::jlimit (-1, numRows - 1, cell.y);
 
     selectedCell = cell;
+    chooseCellFirst = false;
     keyboardNavigationActive = cell.x >= 0 && cell.y >= 0;
 
     if (keyboardNavigationActive)

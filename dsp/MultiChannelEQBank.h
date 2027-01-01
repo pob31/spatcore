@@ -82,6 +82,7 @@ public:
         channelEnabled.assign (static_cast<size_t> (n), static_cast<std::uint8_t> (0));
         pushed.assign (static_cast<size_t> (n), {});
         waiting.assign (static_cast<size_t> (n), static_cast<std::uint8_t> (0));
+        ran.assign (static_cast<size_t> (n), static_cast<std::uint8_t> (0));
         numWaiting.store (0, std::memory_order_relaxed);
 
         for (auto& bandArray : filters)
@@ -170,9 +171,21 @@ public:
             return;
 
         if (channelEnabled[static_cast<size_t> (channel)] == 0)
+        {
+            ran[static_cast<size_t> (channel)] = 0;
             return;
+        }
 
+        // Switched on: from rest, not with what was in the filters when the
+        // channel was switched off, which came out as a burst
         auto& bandArray = filters[static_cast<size_t> (channel)];
+        if (ran[static_cast<size_t> (channel)] == 0)
+        {
+            ran[static_cast<size_t> (channel)] = 1;
+            for (auto& f : bandArray)
+                f.reset();
+        }
+
         if (numWaiting.load (std::memory_order_acquire) > 0)
             takePushed (static_cast<size_t> (channel), bandArray);
 
@@ -227,6 +240,7 @@ private:
 
     std::vector<std::array<OutputEQBiquadFilter, NumBands>> filters;
     std::vector<std::uint8_t> channelEnabled;  // uint8_t avoids vector<bool> proxy
+    std::vector<std::uint8_t> ran;             // audio thread only: enabled in the block before
 
     std::vector<std::array<Band, NumBands>> pushed;   // what each band was last given
     std::vector<std::uint8_t> waiting;                // channels whose filters do not have it yet

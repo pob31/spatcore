@@ -82,6 +82,16 @@ public:
     {
         if (padIndex >= 0 && padIndex < maxPads)
         {
+            // The zones of the pad are others from here on
+            if (padSplit[padIndex] != split)
+                endTouches ([padIndex] (int zoneId)
+                {
+                    for (int q = 0; q < 4; ++q)
+                        if (zoneId == encodeZoneId (padIndex, q))
+                            return true;
+                    return false;
+                });
+
             padSplit[padIndex] = split;
 
             for (auto& dev : devices)
@@ -117,6 +127,12 @@ public:
     //==============================================================================
     void assignZoneToInput (int zoneId, int inputChannel)
     {
+        if (zoneId >= 0 && getInputForZone (zoneId) == inputChannel)
+            return;
+
+        // The zone the input had is touched for it no more
+        endTouches ([former = getZoneForInput (inputChannel)] (int zone) { return zone == former; });
+
         // Remove any previous assignment for this zone
         unassignZone (zoneId);
 
@@ -133,6 +149,13 @@ public:
             zoneToInput[zoneId] = inputChannel;
 
         updateZoneColours();
+    }
+
+    /** Ends every touch there is: the fingers do nothing until they are put down
+        again. For another show, whose inputs are others even in the same places. */
+    void endAllTouches()
+    {
+        endTouches ([] (int) { return true; });
     }
 
     /** All the assignments at once (zoneId -> input), for a new show or a list of
@@ -154,6 +177,7 @@ public:
 
     void unassignZone (int zoneId)
     {
+        endTouches ([zoneId] (int zone) { return zone == zoneId; });    // while the end still reaches its input
         zoneToInput.erase (zoneId);
         updateZoneColours();
     }
@@ -339,10 +363,10 @@ public:
                 device->setSplit (padSplit[padIdx]);
 
                 // Wire touch callback
-                device->onZoneTouch = [this] (int zoneId, float dx, float dy,
-                                              float pressure, bool isStart, bool isEnd)
+                device->onZoneTouch = [this, pad = device.get()] (int finger, int zoneId, float dx, float dy,
+                                                                  float pressure, bool isStart, bool isEnd)
                 {
-                    handleZoneTouch (zoneId, dx, dy, pressure, isStart, isEnd);
+                    handleZoneTouch ({ pad, finger }, zoneId, dx, dy, pressure, isStart, isEnd);
                 };
 
                 devices.push_back (std::move (device));
@@ -384,32 +408,46 @@ private:
 
     std::map<int, int> zoneToInput;  // zoneId → inputChannel (0-based)
 
-    // Accumulated deflections per zone (for 50Hz integration)
-    struct ZoneTouchAccum
+    // The fingers down (for the 50 Hz integration): a pad, and the finger's index
+    // on it. Kept per finger, not per zone, or the first of two fingers on a zone
+    // to lift takes the note and the movement of the other with it.
+    using Finger = std::pair<const LightpadDevice*, int>;
+
+    struct Touch
     {
+        int zoneId = -1;            // the zone it was laid down on
         float dx = 0.0f;
         float dy = 0.0f;
         float pressure = 0.0f;
-        bool active = false;
+        juce::uint32 order = 0;     // of the fingers on a zone, the last one leads
     };
 
-    std::map<int, ZoneTouchAccum> zoneTouchState;
+    std::map<Finger, Touch> touches;
+    juce::uint32 touchesSoFar = 0;
 
-    /** End the touches on the zones `which` picks, as a finger lifting would. */
+    bool isZoneTouched (int zoneId) const
+    {
+        for (const auto& [finger, touch] : touches)
+            if (touch.zoneId == zoneId)
+                return true;
+        return false;
+    }
+
+    /** End the touches on the zones `which` picks, as fingers lifting would. */
     template <typename Which>
     void endTouches (Which&& which)
     {
-        std::vector<int> ending;
-        for (const auto& [zoneId, touch] : zoneTouchState)
-            if (touch.active && which (zoneId))
-                ending.push_back (zoneId);
+        std::vector<Finger> ending;
+        for (const auto& [finger, touch] : touches)
+            if (which (touch.zoneId))
+                ending.push_back (finger);
 
-        for (int zoneId : ending)
-            handleZoneTouch (zoneId, 0.0f, 0.0f, 0.0f, false, true);
+        for (const auto& finger : ending)
+            handleZoneTouch (finger, -1, 0.0f, 0.0f, 0.0f, false, true);
     }
 
     //==============================================================================
-    void handleZoneTouch (int zoneId, float dx, float dy, float pressure,
+    void handleZoneTouch (Finger finger, int zoneId, float dx, float dy, float pressure,
                           bool isStart, bool isEnd)
     {
         // Phase 7: tag onTouchStart / onTouchEnd as hardware-origin so any
@@ -421,29 +459,35 @@ private:
         // A finger still down after its touch was ended for it (a show loaded, the
         // zones handed out again): it moves nothing until it is lifted and put
         // down again, or it would move whichever input has the zone now.
-        if (! isStart && zoneTouchState.find (zoneId) == zoneTouchState.end())
+        const auto known = touches.find (finger);
+        if (! isStart && known == touches.end())
             return;
-
-        // Resolve zone → input channel for start/end callbacks
-        auto it = zoneToInput.find (zoneId);
-        int inputIdx = (it != zoneToInput.end()) ? it->second : -1;
 
         if (isEnd)
         {
-            zoneTouchState.erase (zoneId);
-            if (inputIdx >= 0 && callbacks.onTouchEnd)
+            // The note goes on until the zone's last finger lifts
+            const int zone = known->second.zoneId;
+            touches.erase (known);
+            if (const int inputIdx = getInputForZone (zone);
+                inputIdx >= 0 && ! isZoneTouched (zone) && callbacks.onTouchEnd)
                 callbacks.onTouchEnd (inputIdx);
             return;
         }
 
-        if (isStart && inputIdx >= 0 && callbacks.onTouchStart)
-            callbacks.onTouchStart (inputIdx, pressure);
+        if (isStart)
+        {
+            if (const int inputIdx = getInputForZone (zoneId); inputIdx >= 0 && callbacks.onTouchStart)
+                callbacks.onTouchStart (inputIdx, pressure);
 
-        auto& state = zoneTouchState[zoneId];
+            auto& started = touches[finger];
+            started.zoneId = zoneId;
+            started.order = ++touchesSoFar;
+        }
+
+        auto& state = touches[finger];
         state.dx = dx;
         state.dy = dy;
         state.pressure = pressure;
-        state.active = true;
     }
 
     //==============================================================================
@@ -457,14 +501,17 @@ private:
         spatcore::control::osc::OriginTagScope originScope {
             spatcore::control::osc::OriginTag::Hardware };
 
-        for (auto& [zoneId, state] : zoneTouchState)
+        // One finger leads each zone, the last one laid down: two on a zone would
+        // move its input twice as fast.
+        std::map<int, Touch> leading;
+        for (const auto& [finger, touch] : touches)
+            if (auto& lead = leading[touch.zoneId]; lead.zoneId < 0 || touch.order > lead.order)
+                lead = touch;
+
+        for (const auto& [zoneId, state] : leading)
         {
-            if (! state.active) continue;
-
-            auto it = zoneToInput.find (zoneId);
-            if (it == zoneToInput.end()) continue;
-
-            int inputIdx = it->second;
+            const int inputIdx = getInputForZone (zoneId);
+            if (inputIdx < 0) continue;
 
             float scaledDx = state.dx * sensitivity;
             float scaledDy = -state.dy * sensitivity;  // Negate: Lightpad Y increases downward, WFS Y increases forward

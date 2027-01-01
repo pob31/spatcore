@@ -30,10 +30,20 @@ namespace detail
 {
     inline bool isDigit (juce::juce_wchar c) noexcept { return c >= '0' && c <= '9'; }
 
-    /** Commas as decimal points, the Unicode minus as a hyphen. */
+    /** Commas as decimal points, the Unicode minus and the dashes that a text
+        editor makes of one as a hyphen. */
     inline juce::String normalise (const juce::String& text)
     {
-        return text.replaceCharacter (',', '.').replaceCharacter (juce::juce_wchar (0x2212), '-');
+        return text.replaceCharacter (',', '.')
+                   .replaceCharacter (juce::juce_wchar (0x2212), '-')
+                   .replaceCharacter (juce::juce_wchar (0x2013), '-')
+                   .replaceCharacter (juce::juce_wchar (0x2014), '-');
+    }
+
+    /** Whether a number without its sign starts at `i`. */
+    inline bool digitsStartAt (const juce::String& t, int i, int n) noexcept
+    {
+        return i < n && (isDigit (t[i]) || (t[i] == '.' && i + 1 < n && isDigit (t[i + 1])));
     }
 }
 
@@ -48,17 +58,20 @@ inline std::optional<float> number (const juce::String& text)
 
     for (int i = 0; i < n; ++i)
     {
-        const bool startsNumber = isDigit (t[i])
-                               || (t[i] == '.' && i + 1 < n && isDigit (t[i + 1]))
-                               || (t[i] == '-' && i + 1 < n && (isDigit (t[i + 1]) || t[i + 1] == '.'));
-        if (! startsNumber)
+        // A minus also counts with spaces after it: "- 12" is not 12, the
+        // loudest a level goes
+        int digits = i;
+        if (t[i] == '-')
+            for (++digits; digits < n && t[digits] == ' ';)
+                ++digits;
+        if (! detail::digitsStartAt (t, digits, n))
             continue;
 
-        int end = i + 1;
+        int end = digits + 1;
         while (end < n && (isDigit (t[end]) || t[end] == '.'))
             ++end;
 
-        float value = t.substring (i, end).getFloatValue();
+        float value = t.substring (digits, end).getFloatValue() * (digits > i ? -1.0f : 1.0f);
 
         int next = end;
         while (next < n && t[next] == ' ')

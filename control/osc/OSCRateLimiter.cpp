@@ -3,6 +3,14 @@
 namespace spatcore::control::osc
 {
 
+/** Milliseconds that only go forward. The computer's clock can be set back (a
+    show computer whose clock was wrong finds a time server), and nothing was
+    sent until it had caught up with the last send. */
+static juce::int64 sinceStartMs()
+{
+    return static_cast<juce::int64> (juce::Time::getMillisecondCounterHiRes());
+}
+
 //==============================================================================
 // Construction/Destruction
 //==============================================================================
@@ -118,7 +126,7 @@ void OSCRateLimiter::flushAll()
             ++totalSent;
         }
         queue.clear();
-        lastSendTime[static_cast<size_t>(i)] = juce::Time::currentTimeMillis();
+        lastSendTime[static_cast<size_t>(i)] = sinceStartMs();
     }
 }
 
@@ -195,7 +203,7 @@ void OSCRateLimiter::processTarget(int targetIndex)
     }
 
     queue.clear();
-    lastSendTime[static_cast<size_t>(targetIndex)] = juce::Time::currentTimeMillis();
+    lastSendTime[static_cast<size_t>(targetIndex)] = sinceStartMs();
 }
 
 void OSCRateLimiter::processBroadcast()
@@ -219,7 +227,7 @@ void OSCRateLimiter::processBroadcast()
     broadcastQueue.clear();
 
     // Update all send times
-    auto now = juce::Time::currentTimeMillis();
+    auto now = sinceStartMs();
     for (int i = 0; i < MAX_TARGETS; ++i)
     {
         lastSendTime[static_cast<size_t>(i)] = now;
@@ -231,7 +239,7 @@ bool OSCRateLimiter::canSendToTarget(int targetIndex) const
     if (targetIndex < 0 || targetIndex >= MAX_TARGETS)
         return false;
 
-    auto now = juce::Time::currentTimeMillis();
+    auto now = sinceStartMs();
     auto lastTime = lastSendTime[static_cast<size_t>(targetIndex)];
 
     return (now - lastTime) >= minIntervalMs;

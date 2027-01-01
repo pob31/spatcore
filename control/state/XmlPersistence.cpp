@@ -123,13 +123,20 @@ XmlPersistence::BackupResult XmlPersistence::backUpFile (const juce::File& file,
     // refused (re-audit 2026-09-29, R5). Milliseconds make a clash rare, and
     // a clash that still happens gets a numbered sibling, which the
     // `<prefix>_*.*` listing still finds.
+    // "./": on macOS and Linux JUCE reads a leading '~' as a path of its own,
+    // and a file named "~intro" had its backups somewhere else.
     auto backupFile = backupFolder.getChildFile (
-        file.getFileNameWithoutExtension() + "_" + backupTimestamp() + file.getFileExtension());
+        "./" + file.getFileNameWithoutExtension() + "_" + backupTimestamp() + file.getFileExtension());
     if (backupFile.exists())
         backupFile = backupFile.getNonexistentSibling (true);
 
-    if (! file.copyFileTo (backupFile))
+    // The size too: on Linux JUCE does not notice a write that failed, and a full
+    // disk left empty copies that counted as backups.
+    if (! file.copyFileTo (backupFile) || backupFile.getSize() != file.getSize())
+    {
+        backupFile.deleteFile();
         return {};
+    }
 
     return { true, backupFile };
 }

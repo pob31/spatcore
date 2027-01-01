@@ -110,6 +110,24 @@ public:
         to the cached IR — no file I/O. */
     virtual void setIRParameters (float trimMs, float lengthSec) = 0;
 
+    /** Trim leaves at least this much of a file (all of a shorter one). With
+        less, what is left is brought up to the level of a whole response: from
+        a single sample the reverb gives back what goes in. */
+    static constexpr double kShortestIrSeconds = 0.1;
+
+    /** The samples of the file that are played, for a trim and a length (<= 0: to
+        the end). The same for the CPU and the GPU. */
+    static juce::Range<int> partToPlay (int totalSamples, double rate, float trimMs, float lengthSec)
+    {
+        const int shortest = juce::jmin (totalSamples, juce::jmax (1, static_cast<int> (std::ceil (kShortestIrSeconds * rate))));
+        const double trim = juce::jlimit (0.0, static_cast<double> (totalSamples - shortest), trimMs * 0.001 * rate);
+        const int start = static_cast<int> (trim);
+        const int left = totalSamples - start;
+        const double wanted = lengthSec > 0.0f ? static_cast<double> (lengthSec) * rate : static_cast<double> (left);
+        return juce::Range<int>::withStartAndLength (start, static_cast<int> (juce::jlimit (static_cast<double> (shortest),
+                                                                                            static_cast<double> (left), wanted)));
+    }
+
     /** The currently loaded IR file. */
     virtual const juce::File& getCurrentIRFile() const = 0;
 

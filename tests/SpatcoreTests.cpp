@@ -155,6 +155,7 @@
 #include "spatcore/gpu/GpuHostWorkPool.h"
 #include "spatcore/rt/AudioParallelFor.h"
 #include "spatcore/dsp/DelayTargetSmoother.h"
+#include "spatcore/dsp/InputSpeedLimiter.h"
 #include "spatcore/wfs/InputBufferAlgorithm.h"
 #include "spatcore/wfs/OutputBufferAlgorithm.h"
 #include "spatcore/dsp/OnePoleSmoother.h"
@@ -505,6 +506,260 @@ static void testRenderersPlayAtSmallBlocks()
     {
         CHECK (playsAtBlockSize<spatcore::wfs::OutputBufferAlgorithm> (block));
         CHECK (playsAtBlockSize<spatcore::wfs::InputBufferAlgorithm> (block));
+    }
+}
+
+//==============================================================================
+// Audit 2026-12-31: what the CPU workers do with a level that changes
+
+/** One route through a CPU worker in lock step, behind the smoothing the app's
+    audio callback does: 50 ms on the level once per block, ended at 0. */
+template <typename Processor>
+struct OneRoute
+{
+    explicit OneRoute (int blockSize) : block (blockSize)
+    {
+        if constexpr (std::is_same_v<Processor, spatcore::wfs::InputBufferProcessor>)
+            worker = std::make_unique<Processor> (0, 1, delay, level, zero, frExtra, frLevel, zero);
+        else
+            worker = std::make_unique<Processor> (0, 1, 1, delay, level, zero, frExtra, frLevel, zero);
+        worker->prepare (sr, block);
+        if constexpr (! std::is_same_v<Processor, spatcore::wfs::InputBufferProcessor>)
+        {
+            rings.push_back (std::make_unique<SharedInputRingBuffer>());
+            rings.back()->setSize (std::max (block, 64) * 4);
+            worker->setSharedInputBuffers (rings);
+        }
+        worker->setProcessingEnabled (true);
+        worker->startThread();
+    }
+
+    ~OneRoute() { worker->stopThread (1000); }
+
+    /** Renders `seconds`; `input` gives the sample at an absolute position. */
+    template <typename Input>
+    std::vector<float> run (double seconds, Input&& input)
+    {
+        std::vector<float> out, in ((size_t) block), got ((size_t) block);
+        const float factor = (float) (1.0 - std::exp (-block / sr / 0.050));
+        for (int blocks = (int) (seconds * sr / block); --blocks >= 0;)
+        {
+            level[0] += (target - level[0]) * factor;
+            if (level[0] < 1.0e-6f && target == 0.0f)
+                level[0] = 0.0f;
+            for (auto& v : in)
+                v = input (position++);
+
+            if constexpr (std::is_same_v<Processor, spatcore::wfs::InputBufferProcessor>)
+                worker->pushInput (in.data(), block);
+            else
+            {
+                rings[0]->write (in.data(), block);
+                worker->notifyInputAvailable();
+            }
+
+            for (int have = 0; have < block;)
+            {
+                int n;
+                if constexpr (std::is_same_v<Processor, spatcore::wfs::InputBufferProcessor>)
+                    n = worker->pullOutput (0, got.data(), block - have);
+                else
+                    n = worker->pullOutput (got.data(), block - have);
+                out.insert (out.end(), got.begin(), got.begin() + n);
+                have += n;
+                if (n == 0)
+                    juce::Thread::yield();
+            }
+        }
+        return out;
+    }
+
+    static constexpr double sr = 48000.0;
+    int block;
+    float delay[1] = { 10.0f }, level[1] = { 0.0f }, zero[1] = { 0.0f }, frExtra[1] = { 0.0f }, frLevel[1] = { 0.0f };
+    float target = 1.0f;
+    std::int64_t position = 0;
+    std::vector<std::unique_ptr<SharedInputRingBuffer>> rings;
+    std::unique_ptr<Processor> worker;
+};
+
+/** A mute went down in steps of one device block, 19 % of the signal at 512
+    samples: a click on any sustained low sound. */
+template <typename Processor>
+static void checkMuteHasNoSteps (int block)
+{
+    OneRoute<Processor> route (block);
+    const auto tone = [] (std::int64_t n) { return (float) std::sin (2.0 * juce::MathConstants<double>::pi * 100.0 * (double) (n % 48000) / 48000.0); };
+    route.run (0.6, tone);
+
+    float largest = 0.0f;
+    for (const float target : { 0.0f, 1.0f, 0.0f, 1.0f })
+    {
+        route.target = target;
+        const auto out = route.run (0.35, tone);
+        for (size_t i = 1; i < out.size(); ++i)
+            largest = std::max (largest, std::fabs (out[i] - out[i - 1]));
+    }
+    CHECK (largest < 0.016f);       // the tone itself makes steps of 0.0131
+}
+
+/** A route that opens again plays from where the source is by then. It glided
+    there from where it was at the mute, for as long as the source had rested. */
+template <typename Processor>
+static void checkRouteReopensInPlace (int block)
+{
+    OneRoute<Processor> route (block);
+    const auto silence = [] (std::int64_t) { return 0.0f; };
+    route.run (6.0, silence);
+    route.target = 0.0f;
+    route.run (2.0, silence);
+    route.delay[0] = 25.0f;         // under the 30 ms that are taken at once
+    route.run (0.5, silence);
+    route.target = 1.0f;
+    route.run (0.2, silence);
+
+    const auto click = route.position + block;
+    const auto out = route.run (0.2, [click] (std::int64_t n) { return n == click ? 1.0f : 0.0f; });
+    const auto peak = std::max_element (out.begin(), out.end()) - out.begin();
+    CHECK (std::abs ((int) peak - (block + 1200)) <= 1);
+}
+
+static void testWorkersFadeAndReopen()
+{
+    using namespace spatcore::wfs;
+    for (const int block : { 64, 512, 2048 })
+    {
+        checkMuteHasNoSteps<InputBufferProcessor> (block);
+        checkMuteHasNoSteps<OutputBufferProcessor> (block);
+        checkRouteReopensInPlace<InputBufferProcessor> (block);
+        checkRouteReopensInPlace<OutputBufferProcessor> (block);
+    }
+}
+
+/** What was playing when processing stopped is not the first thing heard at the
+    next start. */
+template <typename Algorithm>
+static float loudestAfterRestart (bool clear)
+{
+    constexpr int block = 256;
+    constexpr double sr = 48000.0;
+    const float delays[1] = { 40.0f }, levels[1] = { 1.0f }, zeros[1] = { 0.0f };
+
+    Algorithm algorithm;
+    algorithm.prepare (1, 1, sr, block, delays, levels, true, zeros, zeros, zeros, zeros);
+    juce::AudioBuffer<float> input (1, block), output (1, block);
+
+    const auto play = [&] (float value, int blocks)
+    {
+        juce::FloatVectorOperations::fill (input.getWritePointer (0), value, block);
+        float loudest = 0.0f;
+        const auto start = juce::Time::getMillisecondCounterHiRes();
+        for (int n = 1; n <= blocks; ++n)
+        {
+            output.clear();
+            juce::AudioSourceChannelInfo info (&output, 0, block);
+            algorithm.processBlock (info, input, 1, 1);
+            loudest = std::max (loudest, output.getMagnitude (0, 0, block));
+            while (juce::Time::getMillisecondCounterHiRes() - start < n * 1000.0 * block / sr)
+                juce::Thread::yield();
+        }
+        return loudest;
+    };
+
+    CHECK (play (0.5f, 40) > 0.4f);
+    algorithm.setProcessingEnabled (false);
+    juce::Thread::sleep (20);
+    if (clear)
+        algorithm.clearHistory();
+    algorithm.setProcessingEnabled (true);
+    const float loudest = play (0.0f, 30);
+    CHECK (! clear || play (0.5f, 40) > 0.4f);      // and it plays on
+    algorithm.releaseResources();
+    return loudest;
+}
+
+static void testStartIsSilentAfterClearHistory()
+{
+    CHECK (loudestAfterRestart<spatcore::wfs::InputBufferAlgorithm> (false) > 0.4f);     // what it is about
+    CHECK (loudestAfterRestart<spatcore::wfs::InputBufferAlgorithm> (true) == 0.0f);
+    CHECK (loudestAfterRestart<spatcore::wfs::OutputBufferAlgorithm> (true) == 0.0f);
+}
+
+/** A band or a whole EQ switched on again starts from rest, and no band is
+    designed above half the sample rate. */
+static void testFiltersStartFromRestAndStayStable()
+{
+    constexpr int block = 480;
+    const auto loudestIn = [] (const std::vector<float>& v)
+    {
+        float loudest = 0.0f;
+        for (const float x : v)
+            loudest = std::max (loudest, std::isfinite (x) ? std::fabs (x) : 1.0e9f);
+        return loudest;
+    };
+
+    for (const int shape : { 1, 2, 3, 5, 6 })
+        for (const bool wholeChannel : { false, true })
+        {
+            spatcore::dsp::MultiChannelEQBank<2> bank;
+            bank.prepare (48000.0, 1);
+            const auto push = [&] (bool on)
+            {
+                if (wholeChannel)
+                    bank.setChannelEnabled (0, on);
+                bank.pushBandParameters (0, 0, on ? shape : 0, 120.0f, 9.0f, 0.7f, 0.7f);
+            };
+            bank.setChannelEnabled (0, true);
+            push (true);
+
+            std::vector<float> buffer ((size_t) block);
+            for (int b = 0; b < 40; ++b)
+            {
+                for (int i = 0; i < block; ++i)
+                    buffer[(size_t) i] = 0.5f * (float) std::sin (0.0131 * (b * block + i));
+                bank.processChannel (0, buffer.data(), block);
+            }
+            push (false);
+            for (int b = 0; b < 4; ++b)
+            {
+                std::fill (buffer.begin(), buffer.end(), 0.0f);
+                bank.processChannel (0, buffer.data(), block);
+            }
+            push (true);
+            std::fill (buffer.begin(), buffer.end(), 0.0f);
+            bank.processChannel (0, buffer.data(), block);
+            CHECK (loudestIn (buffer) == 0.0f);
+        }
+
+    for (const double rate : { 16000.0, 22050.0, 32000.0 })
+    {
+        juce::Random random (7);
+        std::vector<float> noise ((size_t) (int) rate);
+        for (int shape = 1; shape <= 7; ++shape)
+        {
+            spatcore::dsp::OutputEQBiquadFilter eq;
+            eq.prepare (rate);
+            eq.setParameters (shape, 18000.0f, 12.0f, 2.0f, 0.7f);
+            spatcore::dsp::ReverbBiquadFilter reverbEq;
+            reverbEq.prepare (rate);
+            reverbEq.setParameters (std::min (shape, 6), 18000.0f, 12.0f, 2.0f, 0.7f);
+            for (auto& v : noise)
+                v = 0.1f * (random.nextFloat() * 2.0f - 1.0f);
+            auto other = noise;
+            eq.processBlock (noise.data(), (int) noise.size());
+            reverbEq.processBlock (other.data(), (int) other.size());
+            CHECK (loudestIn (noise) < 4.0f && loudestIn (other) < 4.0f);
+        }
+
+        spatcore::dsp::WFSBiquadFilter floor;
+        floor.prepare (rate);
+        floor.setType (spatcore::dsp::WFSBiquadFilter::FilterType::HighShelf);
+        floor.setFrequency (18000.0f);
+        floor.setGainDb (-12.0f);
+        for (auto& v : noise)
+            v = 0.1f * (random.nextFloat() * 2.0f - 1.0f);
+        floor.processBlock (noise.data(), (int) noise.size());
+        CHECK (loudestIn (noise) < 4.0f);
     }
 }
 
@@ -2150,6 +2405,44 @@ static juce::OSCBundle oscBundleChain (int bundles)
     else
         b.addElement (oscBundleChain (bundles - 1));
     return b;
+}
+
+/*  64-bit numbers, as Max and scripts send them, are numbers; and one message of a
+    bundle that does not read does not take the others with it, for a caller that
+    asks to be told. */
+static void testOscWideNumbersAndUnreadMessages()
+{
+    namespace P = spatcore::control::osc::OSCParser;
+    const auto read = [] (const OscBytes& b) { int pos = 0; return P::parseMessage (b.data(), b.size(), pos); };
+
+    OscBytes wide;      // 2.5, -7, 2^40, then a plain int behind them
+    wide.str ("/a").str (",dhhi").i32 (0x40040000u).i32 (0).i32 (0xFFFFFFFFu).i32 (0xFFFFFFF9u).i32 (0x100u).i32 (0).i32 (5);
+    const auto message = read (wide);
+    CHECK (message.size() == 4);
+    CHECK (message[0].isFloat32() && message[0].getFloat32() == 2.5f);
+    CHECK (message[1].isInt32() && message[1].getInt32() == -7);
+    CHECK (message[2].isFloat32() && message[2].getFloat32() == 1099511627776.0f);
+    CHECK (message[3].isInt32() && message[3].getInt32() == 5);
+
+    bool refused = false;
+    try { OscBytes cut; cut.str ("/a").str (",d").i32 (0x40040000u); read (cut); }
+    catch (const juce::OSCFormatError&) { refused = true; }
+    CHECK (refused);
+
+    OscBytes bundle;    // a good message, one with a tag nobody knows, another good one
+    bundle.bundleHeader().i32 (12).str ("/a").str (",i").i32 (1)
+                         .i32 (16).str ("/b").str (",t").i32 (0).i32 (0)
+                         .i32 (12).str ("/c").str (",i").i32 (3);
+    int pos = 0;
+    juce::StringArray unread;
+    const auto kept = P::parseBundle (bundle.data(), bundle.size(), pos, 0, &unread);
+    CHECK (kept.size() == 2 && kept[1].getMessage().getAddressPattern().toString() == "/c");
+    CHECK (unread.size() == 1 && unread[0] == "/b");
+
+    refused = false;
+    try { parseOscBundle (bundle.data(), bundle.size()); }
+    catch (const juce::OSCFormatError&) { refused = true; }
+    CHECK (refused);
 }
 
 static void testOscBundleDepthCap()
@@ -5506,6 +5799,54 @@ static void testSofaLoaderAndRenderer()
         CHECK (bestLag > 0);                             // right leads
         CHECK (std::abs (bestLag - (int) std::lround (relL * fs)) <= 3);
     }
+}
+
+// A set whose tables do not go with what the file says of itself is refused
+// with its reason, and a sound one loads from a folder with any name.
+static void testSofaFilesRefused()
+{
+    using namespace spatcore::binaural;
+
+    juce::MemoryBlock sound;
+    CHECK (juce::File (SPATCORE_TEST_SOFA_FIXTURE).loadFileAsData (sound));
+
+    const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                            .getChildFile (juce::String::fromUTF8 ("spatcore D\xc3\xa9mo \xc3\xa9t\xc3\xa9 ")
+                                           + juce::String (juce::Random::getSystemRandom().nextInt (1 << 30)));
+    CHECK (folder.createDirectory().wasOk());
+
+    // The same file with every `from` as `to`, of the same length
+    const auto loadChanged = [&] (const std::string& from, const std::string& to)
+    {
+        jassert (from.size() == to.size());
+        std::string bytes (static_cast<const char*> (sound.getData()), sound.getSize());
+        int changed = 0;
+        for (auto at = bytes.find (from); ! from.empty() && at != std::string::npos; at = bytes.find (from, at + 1), ++changed)
+            bytes.replace (at, to.size(), to);
+        CHECK (from.empty() || changed > 0);
+
+        const auto file = folder.getChildFile ("set.sofa");
+        CHECK (file.replaceWithData (bytes.data(), bytes.size()));
+        return sofa::loadSofaFile (file, 48000.0);
+    };
+    const auto dimension = [] (int value)
+    {
+        return ("This is a netCDF dimension but not a netCDF variable." + juce::String (value).paddedLeft (' ', 10)).toStdString();
+    };
+
+    CHECK (loadChanged ({}, {}).database != nullptr);
+
+    for (const auto& [from, to] : { std::pair<std::string, std::string> { "Data.Delay", "Data.Delax" },     // no table of delays
+                                    { "Data.IR", "Data.IS" },                                               // no responses
+                                    { dimension (256), dimension (512) },                                   // longer responses than there are
+                                    { dimension (8802), dimension (8801) } })                               // one measurement fewer
+    {
+        const auto refused = loadChanged (from, to);
+        CHECK (refused.database == nullptr);
+        CHECK (refused.status.contains ("a table is missing"));
+    }
+
+    CHECK (folder.deleteRecursively());
 }
 #endif // SPATCORE_TEST_SOFA_FIXTURE
 
@@ -15724,6 +16065,26 @@ static void testLoopGuardDipBelowCeilingNeverTrips()
     CHECK (bitEqualFloat (g.getGain(), 1.0f));
 }
 
+/** A click going round a loop is over the ceiling for one block of each turn,
+    6 dB louder every time, and the trip time never filled up. */
+static void testLoopGuardStopsAShortSoundThatGrows()
+{
+    using namespace loopguard_test;
+
+    LoopGuard g;
+    g.prepare (kSr, true, 6.0f, 0.060);
+
+    std::vector<float> applied;
+    float peak = 0.1f;
+    for (int turn = 0; turn < 40 && ! g.isTripped(); ++turn, peak *= 2.0f)
+    {
+        runBlock (g, peak, kCalmPeak, 64, applied);
+        runBlocks (g, 0.0f, kCalmPeak, 64, 20, applied);
+    }
+    CHECK (g.isTripped());
+    CHECK (peak <= juce::Decibels::decibelsToGain (6.0f + 12.0f + 6.0f + 6.1f));    // within a turn of 12 dB over
+}
+
 //==============================================================================
 /** The operator removes the send: the feed goes calm, and after the release
     time the guard gives the bus back, smoothly and completely. Nothing may come
@@ -17468,6 +17829,76 @@ static void testStereoConfigChangeStability()
     checkStereoReconstruction (d, 256, 888);
 }
 
+/*  A drawn path (InputSpeedLimiter's path mode): followed as fast as the hand
+    drew it when the limit allows it - one point a tick was half of that - and
+    given up when the source is wanted somewhere else. */
+static void testDrawnPath()
+{
+    spatcore::dsp::InputSpeedLimiter limiter;
+    limiter.resize (1);
+    const auto x = [&limiter] { float px = 0, py = 0, pz = 0; limiter.getPosition (0, px, py, pz); return px; };
+    float hand = 0.0f;
+    const auto draw = [&] (float limit, int points)
+    {
+        limiter.setTargetPosition (0, hand, 0.0f, 0.0f);
+        limiter.setSpeedLimit (0, true, limit);
+        limiter.setPathModeEnabled (0, true);
+        limiter.startRecording (0);
+        for (int i = 0; i < points; ++i)
+        {
+            juce::Thread::sleep (21);       // the points are taken 20 ms apart, of the real time
+            hand += 0.02f;
+            limiter.addWaypoint (0, hand, 0.0f, 0.0f);
+            limiter.setTargetPosition (0, hand, 0.0f, 0.0f);
+            limiter.process (0.02f);
+        }
+        limiter.stopRecording (0);
+        limiter.setTargetPosition (0, hand, 0.0f, 0.0f);
+    };
+
+    // 1 m/s, far under the limit of 20
+    draw (20.0f, 25);
+    CHECK (hand - x() < 0.03f);
+
+    // Slower than the hand: points are left when it stops, and it goes on along them
+    const float from = x();
+    draw (0.2f, 25);
+    CHECK (limiter.getWaypointCount (0) > 10 && limiter.isInputMoving (0));
+    limiter.process (0.02f);
+    CHECK (x() > from && limiter.getWaypointCount (0) > 10);
+
+    // A cue puts it elsewhere: there at once, not along the rest of the path first
+    const float here = x();
+    limiter.setTargetPosition (0, -1.0f, 0.0f, 0.0f);
+    limiter.process (0.02f);
+    CHECK (limiter.getWaypointCount (0) == 0 && x() < here);
+
+    // The limit off lets it arrive; on again, it stays there
+    hand = 0.0f;
+    draw (0.2f, 15);
+    limiter.setSpeedLimit (0, false, 0.2f);
+    limiter.process (0.02f);
+    CHECK (std::abs (x() - hand) < 1.0e-6f);
+    limiter.setSpeedLimit (0, true, 0.2f);
+    limiter.process (0.02f);
+    CHECK (std::abs (x() - hand) < 1.0e-6f && ! limiter.isAnyInputMoving());
+}
+
+/*  What of an IR file is played for a trim and a length. A trim at the end of the
+    file left nothing, which kept the old response or none, or one sample, which
+    gives back what goes in. */
+static void testPartOfAnImpulseResponse()
+{
+    using Ir = spatcore::reverb::ReverbIRAlgorithmBase;
+    const auto is = [] (juce::Range<int> part, int start, int length) { return part.getStart() == start && part.getLength() == length; };
+    CHECK (is (Ir::partToPlay (48000, 48000.0, 0.0f, 0.0f), 0, 48000));
+    CHECK (is (Ir::partToPlay (48000, 48000.0, 250.0f, 0.5f), 12000, 24000));
+    CHECK (is (Ir::partToPlay (48000, 48000.0, 1000.0f, 6.0f), 43200, 4800));       // its last tenth of a second
+    CHECK (is (Ir::partToPlay (48000, 48000.0, 30000.0f, 0.0f), 43200, 4800));
+    CHECK (is (Ir::partToPlay (1000, 48000.0, 500.0f, 1.0f), 0, 1000));             // shorter than that: all of it
+    CHECK (is (Ir::partToPlay (48000, 48000.0, 0.0f, 0.001f), 0, 4800));
+}
+
 /*  The typed-value readers: each form a field shows must read back as the
     value it shows, and a text with no number must read as nothing (a word
     typed by mistake must not become 0 - full level on an attenuation). The
@@ -17491,6 +17922,18 @@ static void testTypedValueReaders()
     CHECK (is (typed::number (juce::String::fromUTF8 ("\xe2\x88\x92" "6 dB")), -6.0f));   // Unicode minus
     CHECK (! typed::number ("abc").has_value());
     CHECK (! typed::number ("").has_value());
+
+    // A minus with a space after it, and the dashes a text editor makes of one:
+    // read as 12, a level went to the loudest it can be
+    CHECK (is (typed::number ("- 12"), -12.0f));
+    CHECK (is (typed::number ("-  .5 dB"), -0.5f));
+    CHECK (is (typed::number (juce::String::fromUTF8 ("\xe2\x80\x93" "12")), -12.0f));      // en dash
+    CHECK (is (typed::number (juce::String::fromUTF8 ("\xe2\x80\x94" " 12")), -12.0f));     // em dash
+    CHECK (is (typed::number ("2 - 3"), 2.0f));
+    CHECK (is (typed::number ("10-20"), 10.0f));
+    CHECK (is (typed::number ("--12"), -12.0f));
+    CHECK (! typed::number ("-.").has_value());
+    CHECK (! typed::number ("- ").has_value());
 
     // duration(): units, the bare number after a unit, the clock form
     CHECK (is (typed::duration ("90"), 90.0f));
@@ -17569,6 +18012,9 @@ int main()
         testDelayTargetSmootherDeterminism();
         testDelayTargetSmootherStepAfterRest();
         testRenderersPlayAtSmallBlocks();
+        testWorkersFadeAndReopen();
+        testStartIsSilentAfterClearHistory();
+        testFiltersStartFromRestAndStayStable();
         testOutputBufferPlaysShortDelaysNow();
         testRtSnapshot();
         testRtTripleBuffer();
@@ -17604,6 +18050,7 @@ int main()
         testLoopGuardTripTimeIsBlockSizeIndependent();
         testLoopGuardRampToZeroIsMonotonic();
         testLoopGuardDipBelowCeilingNeverTrips();
+        testLoopGuardStopsAShortSoundThatGrows();
         testLoopGuardReleasesAndRampsBack();
         testLoopGuardReleaseWaitsForSilence();
         testLoopGuardHotReturnDelaysRelease();
@@ -17709,6 +18156,7 @@ int main()
         testOscBundleElementSizeOverflow();
         testOscBundleElementsKeepToTheirOwnBytes();
         testOscBundleDepthCap();
+        testOscWideNumbersAndUnreadMessages();
         testTreeParameterStoreInterceptorRefuses();
         testXmlPersistenceSavesWholeFilesOnly();
         testXmlPersistenceValidatesAppendedNodes();
@@ -17744,6 +18192,8 @@ int main()
         testStructuralHrtfItdAndDc();
         testStructuralHrtfRotationContinuity();
         testTypedValueReaders();
+        testDrawnPath();
+        testPartOfAnImpulseResponse();
         testTrackingPositionFilterRefusesNonFinite();
         testNetworkJsonNestingScan();
         testMcpRequestGuards();
@@ -17751,6 +18201,7 @@ int main()
         testMcpDispatcherTakesAnAppsCatalogAndRunsOnTheCaller();
 #ifdef SPATCORE_TEST_SOFA_FIXTURE
         testSofaLoaderAndRenderer();
+        testSofaFilesRefused();
 #endif
         // Last: these need the MessageManager (the tier enforcement and the
         // queue's drain are juce::Timers). One scope around both brings it up

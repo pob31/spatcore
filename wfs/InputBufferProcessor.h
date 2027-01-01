@@ -6,6 +6,7 @@
 #include "../dsp/WFSHighShelfFilter.h"
 #include "../dsp/WFSBiquadFilter.h"
 #include "../dsp/LiveSourceLevelDetector.h"
+#include "../dsp/BlockGainRamp.h"
 #include "../dsp/DelayTargetSmoother.h"
 #include "../rt/AudioWorkgroupCoordinator.h"
 #include "../dsp/FrDiffusionModel.h"
@@ -55,6 +56,8 @@ public:
         // once we know the sample rate.
         smootherDirect.resize(static_cast<size_t>(numOutputs));
         smootherFR.resize(static_cast<size_t>(numOutputs));
+        directGain.resize(static_cast<size_t>(numOutputs));
+        frGain.resize(static_cast<size_t>(numOutputs));
 
         // Diffusion jitter state (one per output): rand~-style band-limited
         // noise added to the FR delay POST-smoother. frJitterKey is the per-output
@@ -127,7 +130,11 @@ public:
         // the current sample rate.
         const int windowSamples = juce::jmax(2, static_cast<int>(sampleRate * 0.010));
         for (auto& s : smootherDirect) s.prepare(windowSamples);
-        for (auto& s : smootherFR)     s.prepare(windowSamples);
+        // The reflection's extra delay comes as it is worked out, in steps: with
+        // no longest ramp, one step after a rest glided for as long as the rest
+        for (auto& s : smootherFR)     s.prepare(windowSamples, DelayTargetSmoother::longestRamp(sampleRate));
+        for (auto& g : directGain)     g.prepare(maxBlockSize);
+        for (auto& g : frGain)         g.prepare(maxBlockSize);
         sampleCounter = 0;
 
         // Per-output noise stream keys: distinct per (input, output) so every
@@ -200,6 +207,14 @@ public:
         for (size_t o = 0; o < frDiffusionState.size(); ++o)
             FrDiffusion::resetState(frDiffusionState[o], frJitterKey[o]);
         std::fill(frLastLevel.begin(), frLastLevel.end(), 0.0f);
+
+        // Nothing to glide or fade from
+        for (auto& s : smootherDirect) s.reset();
+        for (auto& s : smootherFR)     s.reset();
+        for (auto& g : directGain)     g.reset();
+        for (auto& g : frGain)         g.reset();
+        samplesAvailable.store(0, std::memory_order_release);
+        sampleCounter = 0;
     }
 
     void setProcessingEnabled(bool enabled)
@@ -305,6 +320,10 @@ private:
         int processedBlockCount = 0;
         auto measurementStartTime = juce::Time::getMillisecondCounterHiRes();
 
+        // Digital silence after sound leaves the filters' histories in the
+        // denormal range, where an Intel processor takes up to 17 times as long
+        const juce::ScopedNoDenormals noDenormals;
+
         // Audio workgroup membership: token lives on (and is destroyed on) this thread.
         juce::WorkgroupToken wgToken;
         uint32_t wgSeenGeneration = 0;
@@ -395,6 +414,13 @@ private:
         bool lowCutActive = frLowCutActive.load(std::memory_order_acquire);
         bool highShelfActive = frHighShelfActive.load(std::memory_order_acquire);
 
+        // A filter that is off has no past: switched on again it would play a
+        // burst of what was in it
+        if (! lowCutActive)
+            frLowCutFilter.reset();
+        if (! highShelfActive)
+            frHighShelfFilter.reset();
+
         // Write input to both delay buffers
         // Direct buffer gets unfiltered input, FR buffer gets filtered input
         for (int sample = 0; sample < numSamples; ++sample)
@@ -446,9 +472,37 @@ private:
             float directLevel = sharedLevels[routingIndex];
             float frLevel = (sharedFRLevels != nullptr) ? sharedFRLevels[routingIndex] : 0.0f;
 
-            // Optimization: skip processing if both levels are zero
-            if (directLevel == 0.0f && frLevel == 0.0f)
+            auto& directRamp = directGain[static_cast<size_t>(outChannel)];
+            auto& frRamp = frGain[static_cast<size_t>(outChannel)];
+            directRamp.setTarget(directLevel);
+            frRamp.setTarget(frLevel);
+            if (sampleCounter == 0)
             {
+                directRamp.settle();
+                frRamp.settle();
+            }
+
+            // A tap that is closed forgets its past. The delay goes on following
+            // the source while nobody listens: one that opened again with the
+            // delay it had would take as long to get to the right one as the
+            // source had stood still.
+            const bool direct = ! directRamp.isClosed();
+            const bool fr = ! frRamp.isClosed();
+            if (! direct)
+            {
+                smootherDirect[static_cast<size_t>(outChannel)].reset();
+                hfFilters[static_cast<size_t>(outChannel)].reset();
+            }
+            if (! fr)
+            {
+                smootherFR[static_cast<size_t>(outChannel)].reset();
+                frHFFilters[static_cast<size_t>(outChannel)].reset();
+            }
+
+            // Optimization: skip processing if both are closed
+            if (! direct && ! fr)
+            {
+                frLastLevel[static_cast<size_t>(outChannel)] = 0.0f;
                 // Keep the diffusion stream phase-consistent while inactive (O(1))
                 FrDiffusion::advanceSpan(frDiffusionState[static_cast<size_t>(outChannel)],
                                          frJitterKey[static_cast<size_t>(outChannel)],
@@ -506,12 +560,14 @@ private:
                 smootherFR[outIdx].reset();
             frLastLevel[outIdx] = frLevel;
 
-            smootherDirect[outIdx].observe (directDelaySamples, sampleCounter);
-            smootherFR[outIdx].observe     (frDelaySamples,     sampleCounter);
+            if (direct)
+                smootherDirect[outIdx].observe (directDelaySamples, sampleCounter);
+            if (fr)
+                smootherFR[outIdx].observe (frDelaySamples, sampleCounter);
 
             // FR tap silent this block: advance the diffusion stream in one
             // O(1) span so it stays phase-consistent with active streams.
-            if (frLevel <= 0.0f)
+            if (! fr)
                 FrDiffusion::advanceSpan(frDiffusionState[outIdx], frJitterKey[outIdx],
                                          frJitterCoeffs, numSamples);
 
@@ -524,7 +580,7 @@ private:
                 // ==========================================
                 // Direct signal
                 // ==========================================
-                if (directLevel > 0.0f)
+                if (direct)
                 {
                     // Smoothed delay + teleport gain envelope
                     auto smoothed = smootherDirect[outIdx].smoothedAt (currentSample);
@@ -546,13 +602,13 @@ private:
                     // Apply HF filter (air absorption)
                     float filteredSample = hfFilters[outChannel].processSample(interpolatedSample);
 
-                    outputSample += filteredSample * directLevel * smoothed.gain;
+                    outputSample += filteredSample * directRamp.next() * smoothed.gain;
                 }
 
                 // ==========================================
                 // Floor Reflection signal
                 // ==========================================
-                if (frLevel > 0.0f)
+                if (fr)
                 {
                     // Smoothed FR delay + teleport gain envelope (independent smoother)
                     auto smoothedFr = smootherFR[outIdx].smoothedAt (currentSample);
@@ -585,7 +641,7 @@ private:
                     // Apply FR HF filter (additional air absorption for longer path)
                     float filteredSample = frHFFilters[outChannel].processSample(interpolatedSample);
 
-                    outputSample += filteredSample * frLevel * smoothedFr.gain;
+                    outputSample += filteredSample * frRamp.next() * smoothedFr.gain;
                 }
 
                 outputData[sample] = outputSample;
@@ -650,6 +706,11 @@ private:
     // Replaces the previous inert one-pole on delay targets.
     std::vector<DelayTargetSmoother> smootherDirect;
     std::vector<DelayTargetSmoother> smootherFR;
+
+    // Per-output gains, one direct and one FR: the shared levels change once per
+    // device block, the gain with every sample.
+    std::vector<BlockGainRamp> directGain;
+    std::vector<BlockGainRamp> frGain;
 
     // Monotonic sample counter, advanced once per block. Used as the time
     // axis for DelayTargetSmoother::observe() / smoothedAt().

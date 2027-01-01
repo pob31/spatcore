@@ -98,7 +98,8 @@ public:
     //==============================================================================
     // Touch callback — set by LightpadManager
     //==============================================================================
-    std::function<void (int zoneId, float dx, float dy, float pressure,
+    /** `finger` tells the touches of this pad apart, from lay-down to lift-off. */
+    std::function<void (int finger, int zoneId, float dx, float dy, float pressure,
                         bool isStart, bool isEnd)> onZoneTouch;
 
     //==============================================================================
@@ -127,7 +128,7 @@ public:
         bool isEnd = touch.isTouchEnd;
 
         if (onZoneTouch)
-            onZoneTouch (zoneId, dx, dy, touch.z, touch.isTouchStart, isEnd);
+            onZoneTouch (touchIdx, zoneId, dx, dy, touch.z, touch.isTouchStart, isEnd);
 
         // LED feedback: show white disc at touch position
         if (! showingNumbers)

@@ -115,6 +115,10 @@ public:
     void setMuted (bool muted) noexcept { core.setMuted (muted); }
     void requestClear (int fx = -1) noexcept { core.requestClear (fx); }
 
+    /** Owner's thread, the audio callback held out: what a stop left in the
+        return rings goes. */
+    void forgetReturns() noexcept { core.forgetReturns(); }
+
     void publishChannelParams (int fx, const EffectChannelParams& p) noexcept
     {
         core.publishChannelParams (fx, p);

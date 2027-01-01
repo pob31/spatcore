@@ -224,7 +224,8 @@ public:
         report[2] = static_cast<uint8_t> (juce::jlimit (0, 100, percent));
 
         const juce::ScopedLock sl (writeLock);
-        hid_send_feature_report (deviceHandle, report, FEATURE_REPORT_SIZE);
+        if (deviceHandle != nullptr)        // unplugged meanwhile
+            hid_send_feature_report (deviceHandle, report, FEATURE_REPORT_SIZE);
     }
 
     //==========================================================================
@@ -242,6 +243,8 @@ public:
         report[1] = 0x06;
 
         const juce::ScopedLock sl (writeLock);
+        if (deviceHandle == nullptr)        // unplugged meanwhile
+            return {};
         int res = hid_get_feature_report (deviceHandle, report, FEATURE_REPORT_SIZE);
         if (res < 0) return {};
 
@@ -263,6 +266,8 @@ public:
         report[1] = 0x05;
 
         const juce::ScopedLock sl (writeLock);
+        if (deviceHandle == nullptr)
+            return {};
         int res = hid_get_feature_report (deviceHandle, report, FEATURE_REPORT_SIZE);
         if (res < 0) return {};
 
@@ -290,6 +295,10 @@ private:
 
         if (deviceHandle != nullptr)
         {
+            // What was held when it was last here is not told to be let go
+            std::fill (std::begin (buttonStates), std::end (buttonStates), false);
+            std::fill (std::begin (previousDialPressState), std::end (previousDialPressState), uint8_t (0));
+
             hid_set_nonblocking (deviceHandle, 0);  // Blocking with timeout in read thread
             startThread (juce::Thread::Priority::normal);
 

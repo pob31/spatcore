@@ -161,6 +161,10 @@ public:
         for (int i = 0; i < outs; ++i)
             outputPtrs[(size_t) i] = outputBuffer.getWritePointer (i, startSample);
 
+        // The audio callback itself runs a shelf per node and speaker here: a
+        // reverb that has died away took it thirty times as long
+        const juce::ScopedNoDenormals noDenormals;
+
         mixPool.parallelFor (outs, [&] (int outIdx)
         {
             mixOneOutput (outputPtrs[(size_t) outIdx], numSamples, outIdx, nodes,

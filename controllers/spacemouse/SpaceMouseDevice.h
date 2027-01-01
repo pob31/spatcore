@@ -114,6 +114,11 @@ protected:
         // Try each enumerated path until one opens successfully
         for (auto* cur = devList; cur != nullptr; cur = cur->next)
         {
+            // The maker also has mice and keyboards. Six axes are "multi-axis
+            // controller": page 1, usage 8 (nothing where a system does not say)
+            if ((cur->usage_page != 0 || cur->usage != 0) && ! (cur->usage_page == 0x01 && cur->usage == 0x08))
+                continue;
+
             deviceHandle = hid_open_path (cur->path);
             if (deviceHandle != nullptr)
             {

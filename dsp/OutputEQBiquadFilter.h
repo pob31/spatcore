@@ -61,6 +61,8 @@ public:
         if (shape != newShape || freq != newFreq || gainDb != newGainDb
             || q != newQ || slope != newSlope)
         {
+            if (shape == 0)
+                reset();        // switched on: from rest, not with what was in it when it was switched off
             shape   = newShape;
             freq    = newFreq;
             gainDb  = newGainDb;
@@ -97,6 +99,7 @@ public:
 
         Pure and allocation-free — safe to call from any thread.
     */
+
     static BiquadCoefficients calculateCoefficients (int shape, float freqHz, float gainDb,
                                                      float q, float slope, double sampleRate) noexcept
     {
@@ -106,7 +109,10 @@ public:
         gainDb = std::max (-24.0f, std::min (gainDb, 24.0f));
         shape  = std::max (0, std::min (shape, 7));
 
-        const double freq = freqHz;
+        // Above half the sample rate the poles leave the unit circle: a high cut
+        // at 18 kHz on an interface at 32 kHz grew until it was infinite. From
+        // 44.1 kHz up, 20 kHz is below this.
+        const double freq = sampleRate > 0.0 ? std::min (static_cast<double> (freqHz), highestFrequency (sampleRate)) : freqHz;
 
         double b0 = 1.0, b1 = 0.0, b2 = 0.0;
         double a1 = 0.0, a2 = 0.0;
@@ -229,6 +235,9 @@ public:
 
         return { b0, b1, b2, a1, a2, true };
     }
+
+    /** The highest frequency a band is designed at. */
+    static double highestFrequency (double sampleRate) noexcept { return 0.46 * sampleRate; }
 
     //==========================================================================
     float processSample (float input)

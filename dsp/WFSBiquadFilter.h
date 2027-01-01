@@ -127,7 +127,10 @@ private:
             return;
 
         constexpr float pi = 3.14159265358979f;
-        float w0 = 2.0f * pi * frequency / static_cast<float>(sampleRate);
+        // Not above half the sample rate, as in OutputEQBiquadFilter: this one
+        // has no way back from infinity, and one input took every speaker along
+        const float usable = std::min(frequency, 0.46f * static_cast<float>(sampleRate));
+        float w0 = 2.0f * pi * usable / static_cast<float>(sampleRate);
         float cosw0 = std::cos(w0);
         float sinw0 = std::sin(w0);
 

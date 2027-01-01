@@ -135,6 +135,24 @@ namespace OSCParser
                     pos = alignTo4(pos + blobSize);
                     break;
                 }
+                case 'd':  // float64: what Max and many scripts send
+                case 'h':  // int64
+                {
+                    if (dataSize - pos < 8)
+                        throw juce::OSCFormatError("OSC argument cut short");
+                    const int64_t bits = readInt64(data, dataSize, pos);
+                    if (type == 'd')
+                    {
+                        double value = 0.0;
+                        std::memcpy(&value, &bits, sizeof(double));
+                        message.addFloat32(static_cast<float>(value));
+                    }
+                    else if (bits >= INT32_MIN && bits <= INT32_MAX)
+                        message.addInt32(static_cast<int32_t>(bits));
+                    else
+                        message.addFloat32(static_cast<float>(bits));
+                    break;
+                }
                 case 'T':  // True
                     message.addArgument(juce::OSCArgument(true));
                     break;
@@ -143,7 +161,7 @@ namespace OSCParser
                     break;
                 default:
                     // Unknown tags would desync the parser: payload size is
-                    // tag-dependent (e.g. 'd' / 'h' carry 8 bytes), and the
+                    // tag-dependent (e.g. 't' carries 8 bytes), and the
                     // OSC spec does not permit silently skipping them.
                     // Bail out instead — caller catches OSCFormatError.
                     throw juce::OSCFormatError("Unknown OSC type tag");
@@ -156,7 +174,10 @@ namespace OSCParser
     // Parse an OSC bundle. dataSize is where this bundle's bytes end: the
     // whole packet at the top level, the element's own end when nested.
     // depth counts the bundles around this one; the caller starts at 0.
-    inline juce::OSCBundle parseBundle(const char* data, int dataSize, int& pos, int depth = 0)
+    // With `unread`, a message that does not read is left out and its address
+    // added there, and the others are kept; without it, the bundle is refused.
+    inline juce::OSCBundle parseBundle(const char* data, int dataSize, int& pos, int depth = 0,
+                                       juce::StringArray* unread = nullptr)
     {
         if (depth >= maxBundleDepth)
             throw juce::OSCFormatError("OSC bundles nested too deeply");
@@ -186,14 +207,27 @@ namespace OSCParser
             if (elementSize >= 8 && std::memcmp(data + pos, "#bundle", 7) == 0)
             {
                 // Nested bundle
-                auto nestedBundle = parseBundle(data, elementEnd, pos, depth + 1);
+                auto nestedBundle = parseBundle(data, elementEnd, pos, depth + 1, unread);
                 bundle.addElement(nestedBundle);
             }
             else
             {
                 // Message
-                auto message = parseMessage(data, elementEnd, pos);
-                bundle.addElement(message);
+                const int elementStart = pos;
+                try
+                {
+                    auto message = parseMessage(data, elementEnd, pos);
+                    bundle.addElement(message);
+                }
+                catch (const juce::OSCFormatError&)
+                {
+                    if (unread == nullptr)
+                        throw;
+                    juce::String address;
+                    for (int i = elementStart; i < elementEnd && i - elementStart < 80 && data[i] >= 32 && data[i] < 127; ++i)
+                        address << juce::String::charToString(static_cast<juce::juce_wchar>(data[i]));
+                    unread->add(address.isNotEmpty() ? address : juce::String("a message"));
+                }
             }
 
             pos = elementEnd;  // Ensure we're at the correct position

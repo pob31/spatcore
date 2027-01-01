@@ -814,7 +814,19 @@ public:
         within returnCushionBlocks blocks rather than immediately. Draining the
         rings would need the audio thread's cursor, and a second clear path
         through the callback buys a millisecond at the cost of an audio-thread
-        code path that runs at the worst possible moment. */
+        code path that runs at the worst possible moment. When processing has
+        stopped nothing plays it out, and it would be the first thing heard at
+        the next start: see forgetReturns(). */
+    /** The rings start again empty. Only while nobody pulls from them: the
+        owner has stopped processing and holds the audio callback out. */
+    void forgetReturns() noexcept
+    {
+        const juce::SpinLock::ScopedLockType lock (procLock);
+        if (ready.load (std::memory_order_relaxed))
+            for (auto& ring : returnRings)
+                discardFromRing (*ring, ring->getAvailableData());
+    }
+
     void requestClear (int fx = -1) noexcept
     {
         if (fx < 0)

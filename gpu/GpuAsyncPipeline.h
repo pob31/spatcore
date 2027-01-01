@@ -135,6 +135,39 @@ public:
         return true;
     }
 
+    /** Starts again from silence, with the backend and the depth it has: what is
+        on its way through the rings goes, and `clearBackend` is called while the
+        pump is stopped to clear what the backend holds. Owner's thread, with the
+        audio callback held out. False when there was nothing running. */
+    template <typename ClearBackend>
+    bool restart (ClearBackend&& clearBackend)
+    {
+        if (! readyFlag.load (std::memory_order_acquire) || backend == nullptr)
+            return false;
+
+        readyFlag.store (false, std::memory_order_release);
+        signalThreadShouldExit();
+        notify();
+        stopThread (4000);
+
+        clearBackend();
+        for (auto& ring : ringsIn)
+            ring->reset();
+        for (auto& ring : ringsOut)
+        {
+            ring->reset();
+            for (int d = 0; d < depthBlocks; ++d)
+                ring->write (zeroBlock.data(), blockSize);
+        }
+        lateSamples = 0;
+        lastPopWasSilent = false;
+
+        spatcore::rt::startAudioThread (*this, juce::Thread::RealtimeOptions {}
+                                 .withApproximateAudioProcessingTime (blockSize, sampleRate));
+        readyFlag.store (true, std::memory_order_release);
+        return true;
+    }
+
     void release()
     {
         readyFlag.store (false, std::memory_order_release);
@@ -250,6 +283,8 @@ public:
 private:
     void run() override
     {
+        const juce::ScopedNoDenormals noDenormals;     // the host side runs filters
+
         while (! threadShouldExit())
         {
             // The last ring of each side: the other end goes through the channels

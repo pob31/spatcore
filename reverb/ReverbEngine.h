@@ -149,6 +149,12 @@ public:
     */
     void startProcessing()
     {
+        // Released, and not prepared since: the device has closed and none has
+        // opened. prepareToPlay() is always followed by another start.
+        if (static_cast<int> (nodeInputBuffers.size()) < numReverbNodes
+            || static_cast<int> (nodeOutputBuffers.size()) < numReverbNodes)
+            return;
+
         if (! isThreadRunning())
             spatcore::rt::startAudioThread (*this, juce::Thread::RealtimeOptions{}
                                      .withApproximateAudioProcessingTime (internalBlockSize, sampleRate));
@@ -724,6 +730,9 @@ private:
 
     void run() override
     {
+        // A tail that dies away ends in denormals, in every delay line and filter
+        const juce::ScopedNoDenormals noDenormals;
+
         // Audio workgroup membership: token lives on (and is destroyed on) this thread.
         // This is also the fork-join calling thread for parallelPool, so the whole
         // reverb worker group ends up in the same workgroup.
