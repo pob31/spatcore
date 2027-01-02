@@ -1,15 +1,12 @@
 #include "OSCRateLimiter.h"
+#include "../../rt/SteadyTime.h"
 
 namespace spatcore::control::osc
 {
 
-/** Milliseconds that only go forward. The computer's clock can be set back (a
-    show computer whose clock was wrong finds a time server), and nothing was
-    sent until it had caught up with the last send. */
-static juce::int64 sinceStartMs()
-{
-    return static_cast<juce::int64> (juce::Time::getMillisecondCounterHiRes());
-}
+/** Not the time of day: nothing was sent after the computer's clock had been
+    set back, until it had caught up with the last send. */
+static juce::int64 sinceStartMs() { return spatcore::rt::steadyMs(); }
 
 //==============================================================================
 // Construction/Destruction

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <array>
 #include <memory>
+#include "../rt/SteadyTime.h"
 
 namespace spatcore::dsp {
 
@@ -357,7 +358,7 @@ public:
         state.drawnTo = { x, y, z };        // also the points the rate limit drops
 
         // Rate-limit waypoint capture
-        juce::int64 now = juce::Time::currentTimeMillis();
+        const juce::int64 now = spatcore::rt::steadyMs();
         if (now - state.lastWaypointTime < waypointIntervalMs)
             return false;
 

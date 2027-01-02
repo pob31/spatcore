@@ -137,7 +137,7 @@ private:
     {
         juce::String toolName;
         juce::String argsJson;   // canonical JSON so a token only validates the same call
-        juce::Time   expiresAt;
+        juce::int64  expiresAtMs = 0;   // spatcore::rt::steadyMs(), as the two below
     };
 
     juce::CriticalSection lock;
@@ -147,9 +147,11 @@ private:
     // Network-tab toggle. Conservative default; the operator decides when
     // an AI session is active.
     std::atomic<bool> aiEnabled { false };
-    juce::Time gateOpenedUntil; // zero-initialised → gate starts closed
+    // Not times of day: a clock that is set back would leave the assistant its
+    // window for as long as it was set back.
+    juce::int64 gateOpenUntilMs = 0;            // gate starts closed
     bool gateOpen = false;
-    juce::Time tier2AutoConfirmUntil;  // zero-initialised → off
+    juce::int64 tier2AutoConfirmUntilMs = 0;    // off
     bool tier2AutoConfirmOpen = false;
     // Phase 8: throttle for the countdown UI tick. The 4 Hz internal
     // timer still runs (token expiry needs 250 ms precision) but
