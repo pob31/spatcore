@@ -106,9 +106,17 @@ namespace
         return juce::Uuid().toDashedString();
     }
 
-    /** That many seconds from now, and how many are left until then. */
-    juce::int64 inSeconds (int seconds)    { return rt::steadyMs() + juce::int64 { 1000 } * seconds; }
-    int secondsUntil (juce::int64 whenMs)  { return static_cast<int> (juce::jmax (juce::int64 {}, whenMs - rt::steadyMs() + 500) / 1000); }
+}
+
+MCPTierEnforcement::Deadline MCPTierEnforcement::Deadline::in (int seconds)
+{
+    const auto ms = juce::int64 { 1000 } * seconds;
+    return { rt::steadyMs() + ms, juce::Time::currentTimeMillis() + ms };
+}
+
+juce::int64 MCPTierEnforcement::Deadline::msLeft() const
+{
+    return juce::jmax (juce::int64 {}, juce::jmin (steadyMs - rt::steadyMs(), timeOfDayMs - juce::Time::currentTimeMillis()));
 }
 
 MCPTierEnforcement::MCPTierEnforcement()
@@ -128,12 +136,10 @@ void MCPTierEnforcement::timerCallback()
     bool tier2StillOpen = false;
     {
         const juce::ScopedLock sl (lock);
-        const auto now = rt::steadyMs();
-
         // Token expiry
         for (auto it = pending.begin(); it != pending.end(); )
         {
-            if (it->second.expiresAtMs <= now)
+            if (it->second.expires.passed())
             {
                 it = pending.erase (it);
                 changed = true;
@@ -143,14 +149,14 @@ void MCPTierEnforcement::timerCallback()
         }
 
         // Gate auto-close
-        if (gateOpen && gateOpenUntilMs <= now)
+        if (gateOpen && gateOpenUntil.passed())
         {
             gateOpen = false;
             changed = true;
         }
 
         // Tier-2 auto-confirm auto-close
-        if (tier2AutoConfirmOpen && tier2AutoConfirmUntilMs <= now)
+        if (tier2AutoConfirmOpen && tier2AutoConfirmUntil.passed())
         {
             tier2AutoConfirmOpen = false;
             changed = true;
@@ -189,7 +195,7 @@ juce::String MCPTierEnforcement::issueToken (const juce::String& toolName, const
     PendingConfirmation entry;
     entry.toolName  = toolName;
     entry.argsJson  = canonicalArgsJson (args);
-    entry.expiresAtMs = inSeconds (kConfirmationLifetimeSec);
+    entry.expires = Deadline::in (kConfirmationLifetimeSec);
 
     const auto token = generateToken();
     {
@@ -221,7 +227,7 @@ bool MCPTierEnforcement::consumeMatchingToken (const juce::String& toolName, con
         return false;
     if (it->second.argsJson != canonical)
         return false;
-    if (it->second.expiresAtMs <= rt::steadyMs())
+    if (it->second.expires.passed())
     {
         pending.erase (it);
         return false;
@@ -252,16 +258,15 @@ bool MCPTierEnforcement::peekExpiredMatch (const juce::String& toolName,
         return false;
     if (it->second.argsJson != canonical)
         return false;
-    return it->second.expiresAtMs <= rt::steadyMs();
+    return it->second.expires.passed();
 }
 
 void MCPTierEnforcement::purgeExpired()
 {
     const juce::ScopedLock sl (lock);
-    const auto now = rt::steadyMs();
     for (auto it = pending.begin(); it != pending.end(); )
     {
-        if (it->second.expiresAtMs <= now) it = pending.erase (it);
+        if (it->second.expires.passed()) it = pending.erase (it);
         else                              ++it;
     }
 }
@@ -365,7 +370,7 @@ void MCPTierEnforcement::openSafetyGate()
     {
         const juce::ScopedLock sl (lock);
         gateOpen          = true;
-        gateOpenUntilMs   = inSeconds (kSafetyGateLifetimeSec);
+        gateOpenUntil     = Deadline::in (kSafetyGateLifetimeSec);
         // Reset the throttle so the FIRST countdown tick happens
         // ~10 s after open (not on the next 250 ms internal tick).
         lastCountdownNotifyMs = static_cast<juce::int64> (juce::Time::getMillisecondCounter());
@@ -378,7 +383,7 @@ void MCPTierEnforcement::closeSafetyGate()
     {
         const juce::ScopedLock sl (lock);
         gateOpen          = false;
-        gateOpenUntilMs   = 0;
+        gateOpenUntil     = {};
     }
     notifyListeners();
 }
@@ -386,14 +391,14 @@ void MCPTierEnforcement::closeSafetyGate()
 bool MCPTierEnforcement::isSafetyGateOpen() const noexcept
 {
     const juce::ScopedLock sl (lock);
-    return gateOpen && gateOpenUntilMs > rt::steadyMs();
+    return gateOpen && ! gateOpenUntil.passed();
 }
 
 int MCPTierEnforcement::secondsUntilGateCloses() const noexcept
 {
     const juce::ScopedLock sl (lock);
     if (! gateOpen) return 0;
-    return secondsUntil (gateOpenUntilMs);
+    return static_cast<int> ((gateOpenUntil.msLeft() + 500) / 1000);
 }
 
 void MCPTierEnforcement::openTier2AutoConfirm()
@@ -401,7 +406,7 @@ void MCPTierEnforcement::openTier2AutoConfirm()
     {
         const juce::ScopedLock sl (lock);
         tier2AutoConfirmOpen  = true;
-        tier2AutoConfirmUntilMs = inSeconds (kTier2AutoConfirmLifetimeSec);
+        tier2AutoConfirmUntil = Deadline::in (kTier2AutoConfirmLifetimeSec);
         lastCountdownNotifyMs = static_cast<juce::int64> (juce::Time::getMillisecondCounter());
     }
     notifyListeners();
@@ -412,7 +417,7 @@ void MCPTierEnforcement::closeTier2AutoConfirm()
     {
         const juce::ScopedLock sl (lock);
         tier2AutoConfirmOpen  = false;
-        tier2AutoConfirmUntilMs = 0;
+        tier2AutoConfirmUntil = {};
     }
     notifyListeners();
 }
@@ -420,14 +425,14 @@ void MCPTierEnforcement::closeTier2AutoConfirm()
 bool MCPTierEnforcement::isTier2AutoConfirmActive() const noexcept
 {
     const juce::ScopedLock sl (lock);
-    return tier2AutoConfirmOpen && tier2AutoConfirmUntilMs > rt::steadyMs();
+    return tier2AutoConfirmOpen && ! tier2AutoConfirmUntil.passed();
 }
 
 int MCPTierEnforcement::secondsUntilTier2AutoConfirmCloses() const noexcept
 {
     const juce::ScopedLock sl (lock);
     if (! tier2AutoConfirmOpen) return 0;
-    return secondsUntil (tier2AutoConfirmUntilMs);
+    return static_cast<int> ((tier2AutoConfirmUntil.msLeft() + 500) / 1000);
 }
 
 void MCPTierEnforcement::setAIEnabled (bool on)

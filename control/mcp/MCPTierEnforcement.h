@@ -133,11 +133,22 @@ private:
     bool peekExpiredMatch (const juce::String& toolName, const juce::var& args) const;
     void purgeExpired();
 
+    /** An end on two clocks, passed when either says so. The time of day can be
+        set back, and would leave the assistant its window for that much longer;
+        the other one stands still while a laptop sleeps, on macOS and Linux. */
+    struct Deadline
+    {
+        juce::int64 steadyMs = 0, timeOfDayMs = 0;
+        static Deadline in (int seconds);
+        juce::int64 msLeft() const;             // 0 when passed
+        bool passed() const { return msLeft() <= 0; }
+    };
+
     struct PendingConfirmation
     {
         juce::String toolName;
         juce::String argsJson;   // canonical JSON so a token only validates the same call
-        juce::int64  expiresAtMs = 0;   // spatcore::rt::steadyMs(), as the two below
+        Deadline     expires;
     };
 
     juce::CriticalSection lock;
@@ -147,11 +158,9 @@ private:
     // Network-tab toggle. Conservative default; the operator decides when
     // an AI session is active.
     std::atomic<bool> aiEnabled { false };
-    // Not times of day: a clock that is set back would leave the assistant its
-    // window for as long as it was set back.
-    juce::int64 gateOpenUntilMs = 0;            // gate starts closed
+    Deadline gateOpenUntil;                     // gate starts closed
     bool gateOpen = false;
-    juce::int64 tier2AutoConfirmUntilMs = 0;    // off
+    Deadline tier2AutoConfirmUntil;             // off
     bool tier2AutoConfirmOpen = false;
     // Phase 8: throttle for the countdown UI tick. The 4 Hz internal
     // timer still runs (token expiry needs 250 ms precision) but

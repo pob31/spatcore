@@ -137,6 +137,21 @@ public:
         return deviceManager.setAudioDeviceSetup (wanted, true);
     }
 
+    /** Opens `setup`, the one that is open now with another rate or block size,
+        or opened anew. That is no choice of a device: with something else open in
+        the place of the chosen one, or the output alone because its input has
+        gone, the chosen one stays chosen. */
+    static juce::String changeFormat (juce::AudioDeviceManager& manager,
+                                      const juce::AudioDeviceManager::AudioDeviceSetup& setup)
+    {
+        bool isTheChosenOne = true;
+        if (const auto chosen = manager.createStateXml())
+            isTheChosenOne = setup.outputDeviceName == chosen->getStringAttribute ("audioOutputDeviceName", chosen->getStringAttribute ("audioDeviceName"))
+                          && setup.inputDeviceName == chosen->getStringAttribute ("audioInputDeviceName", chosen->getStringAttribute ("audioDeviceName"))
+                          && manager.getCurrentAudioDeviceType() == chosen->getStringAttribute ("deviceType");
+        return manager.setAudioDeviceSetup (setup, isTheChosenOne);
+    }
+
     //==========================================================================
     // Truthful facts about what is OPEN. The UI must gate on these, not on the
     // device's channel-name counts: a channel the device lists but never opened
