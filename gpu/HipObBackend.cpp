@@ -335,19 +335,10 @@ bool HipObBackend::prepare (int numInputs, int numOutputs, int blockSize,
     ready = true;
     lastError.clear();
 
-    // Warmup launch, as in the CUDA twin: the first block takes 5 ms at 32 x 32
-    // and 22 ms at 64 x 64 (Radeon 780M, 2027-01-02, tools/gpu-first-block.cpp),
-    // and the cushion after a start is about 20 ms. One silent block here on the
-    // setup thread, then back to the state of a fresh prepare(). The other
-    // families were measured too: they stay under it on every vendor.
-    {
-        std::vector<const float*> warmIn ((size_t) m.numIn, nullptr);
-        std::vector<float*> warmOut ((size_t) m.numOut, nullptr);
-        if (! processBlock (warmIn.data(), warmOut.data()))
-            return false;                    // lastError set, ready cleared
-        reset();
-        m.frBasePrev.assign ((size_t) m.numIn * (size_t) m.numOut, 1.0f);
-    }
+    // hipMemset only queues the clearing, 800 MB at 64 x 64: without this the
+    // first block waited for it, 22 ms on a Radeon 780M, and the cushion after
+    // a start is about 20 (tools/gpu-first-block.cpp; 9 ms with it).
+    hipDeviceSynchronize();
     return true;
 }
 
@@ -619,6 +610,7 @@ void HipObBackend::reset() noexcept
         hipMemset (m.dShelfState, 0, stateBytes);
     if (m.dFrShelfState != nullptr && stateBytes > 0)
         hipMemset (m.dFrShelfState, 0, stateBytes);
+    hipDeviceSynchronize();     // here, not in the next block: see prepare()
     m.frHost.reset();
     m.writePos = 0;
 

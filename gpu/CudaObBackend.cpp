@@ -697,6 +697,7 @@ void CudaObBackend::reset() noexcept
         cudaMemset (m.dShelfState, 0, stateBytes);
     if (m.dFrShelfState != nullptr && stateBytes > 0)
         cudaMemset (m.dFrShelfState, 0, stateBytes);
+    cudaDeviceSynchronize();    // the clearing is only queued: waited for here, not in the next block
     m.frHost.reset();
     m.writePos = 0;
 
