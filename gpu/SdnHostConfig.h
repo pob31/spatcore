@@ -229,8 +229,9 @@ public:
         the derivation there. Both branches matter:
           • s − s' = −D            → safe iff C <= D
           • s − s' = MAX_DELAY − D → safe iff C <= MAX_DELAY − D  (ring wrap)
-        and D must be the EFFECTIVE delay, because a crossfading path reads both
-        the old and the new tap for the ~10 ms ramp.
+        and a crossfading path reads BOTH the old and the new tap for the ~10 ms
+        ramp: the shorter of the two is the limit in the first line, the LONGER
+        one in the second.
 
         On the GPU a chunk boundary is a KERNEL-LAUNCH boundary (the grid-wide
         barrier), since the node-parallel kernel spreads nodes across blocks and
@@ -243,10 +244,9 @@ public:
         int c = numSamples;
         for (int p = 0; p < numPaths; ++p)
         {
-            const int d = (crossfadeMix[(size_t) p] >= 1.0f)
-                            ? delayLength[(size_t) p]
-                            : std::min (delayLength[(size_t) p], targetDelayLength[(size_t) p]);
-            c = std::min (c, std::min (d, MAX_DELAY_SAMPLES - d));
+            const int old  = delayLength[(size_t) p];
+            const int next = (crossfadeMix[(size_t) p] >= 1.0f) ? old : targetDelayLength[(size_t) p];
+            c = std::min (c, std::min (std::min (old, next), MAX_DELAY_SAMPLES - std::max (old, next)));
         }
         return std::max (1, c);
     }

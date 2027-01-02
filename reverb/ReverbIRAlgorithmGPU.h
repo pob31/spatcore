@@ -212,6 +212,31 @@ public:
     void setDiagnostics (ReverbDiagnostics* d) { diagPtr = d; }
 #endif
 
+    /** An impulse response at the engine's rate, converted as juce::dsp::Convolution
+        does it for the CPU reverb: an interpolator alone folds what a 96 kHz file
+        has above 24 kHz into the sound of a show at 48. */
+    static std::vector<float> atRate (const float* samples, int num, double from, double to)
+    {
+        if (std::abs (from - to) <= 1.0)
+            return { samples, samples + num };
+
+        const double ratio = from / to;
+        juce::AudioBuffer<float> original (1, num);
+        original.copyFrom (0, 0, samples, num);
+        juce::MemoryAudioSource memory (original, false);
+        juce::ResamplingAudioSource converter (&memory, false, 1);
+
+        const int length = juce::roundToInt (juce::jmax (1.0, num / ratio));
+        converter.setResamplingRatio (ratio);
+        converter.prepareToPlay (length, from);
+
+        std::vector<float> out (static_cast<size_t> (length));
+        float* channel = out.data();
+        juce::AudioBuffer<float> result (&channel, 1, length);
+        converter.getNextAudioBlock ({ &result, 0, length });
+        return out;
+    }
+
 private:
     int depthFor (double rate, int block) const { return decltype (pipeline)::depthFor (kCushionMs, rate, block, deviceBlockSize); }
 
@@ -234,20 +259,7 @@ private:
         // Mono source (channel 0, matching the CPU per-node mono convolution).
         const float* src = cachedIRBuffer.getReadPointer (0, startSample);
 
-        // Resample to the engine rate when needed.
-        std::vector<float> mono;
-        if (std::abs (srcRate - sampleRate) > 1.0)
-        {
-            const double ratio = srcRate / sampleRate;
-            const int outLen = juce::jmax (1, (int) (numToUse / ratio));
-            mono.resize ((size_t) outLen);
-            juce::LagrangeInterpolator resampler;
-            resampler.process (ratio, src, mono.data(), outLen, numToUse, 0);
-        }
-        else
-        {
-            mono.assign (src, src + numToUse);
-        }
+        auto mono = atRate (src, numToUse, srcRate, sampleRate);
 
         // Cap to the device allocation bound.
         const size_t maxSamples = (size_t) (kMaxIrSeconds * sampleRate);

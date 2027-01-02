@@ -262,19 +262,18 @@ public:
         to it because program order put every read before the colliding write;
         a parallel sweep is not, so it is easy to miss.
 
-        D must be the EFFECTIVE delay: while a path crossfades, readFromDelayAt
-        reads BOTH the old and new tap, so the shorter is live for the ~10 ms
-        ramp after any geometry or sdnScale change. Using targetDelayLength
-        alone would race for exactly those blocks. */
+        While a path crossfades, for the ~10 ms after any geometry or sdnScale
+        change, readFromDelayAt reads BOTH the old and the new tap: the shorter
+        of the two is the limit in the first line, the LONGER one in the second.
+        SdnHostConfig::chunkSamplesForBlock is the same bound: change both. */
     int chunkSamplesForBlock (int numSamples) const noexcept
     {
         int c = numSamples;
         for (const auto& path : paths)
         {
-            const int d = (path.crossfadeMix >= 1.0f)
-                            ? path.delayLength
-                            : juce::jmin (path.delayLength, path.targetDelayLength);
-            c = juce::jmin (c, juce::jmin (d, MAX_DELAY_SAMPLES - d));
+            const int old  = path.delayLength;
+            const int next = (path.crossfadeMix >= 1.0f) ? old : path.targetDelayLength;
+            c = juce::jmin (c, juce::jmin (old, next), MAX_DELAY_SAMPLES - juce::jmax (old, next));
         }
         return juce::jmax (1, c);
     }

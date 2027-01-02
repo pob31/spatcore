@@ -209,7 +209,9 @@
 #include "spatcore/control/mcp/MCPRequestGuards.h"
 #include "spatcore/control/mcp/MCPTransport.h"
 #include "spatcore/control/mcp/MCPDispatcher.h"
+#include "spatcore/control/mcp/MCPTierEnforcement.h"
 #include "spatcore/reverb/ReverbSDNAlgorithm.h"
+#include "spatcore/gpu/SdnHostConfig.h"
 #include "spatcore/reverb/ReverbFDNAlgorithm.h"
 #include "spatcore/io/HardwareIndexMap.h"
 #include "spatcore/io/DeviceHost.h"
@@ -17899,6 +17901,139 @@ static void testPartOfAnImpulseResponse()
     CHECK (is (Ir::partToPlay (48000, 48000.0, 0.0f, 0.001f), 0, 4800));
 }
 
+/*  The GPU reverb's impulse response at another rate than the file's: what the
+    show's rate cannot carry is taken out, not folded into the audible range, and
+    the rest keeps its level and its length. */
+static void testImpulseResponseAtAnotherRate()
+{
+    const auto toneAfter = [] (double hz, double from, double to)
+    {
+        std::vector<float> in (static_cast<size_t> (from));         // a second
+        for (size_t i = 0; i < in.size(); ++i)
+            in[i] = static_cast<float> (std::sin (juce::MathConstants<double>::twoPi * hz * static_cast<double> (i) / from));
+        const auto out = ReverbIRAlgorithmGPU::atRate (in.data(), static_cast<int> (in.size()), from, to);
+        CHECK (std::abs (static_cast<double> (out.size()) - to) <= 1.0);
+
+        double energy = 0.0;
+        for (size_t i = out.size() / 10; i < out.size() * 9 / 10; ++i)
+            energy += static_cast<double> (out[i]) * out[i];
+        return 10.0 * std::log10 (juce::jmax (1.0e-30, energy / (static_cast<double> (out.size()) * 0.8) * 2.0));   // 0 dB: the tone as it went in
+    };
+
+    CHECK (std::abs (toneAfter (1000.0, 96000.0, 48000.0)) < 0.5);
+    CHECK (std::abs (toneAfter (1000.0, 44100.0, 48000.0)) < 0.5);
+    CHECK (toneAfter (40000.0, 96000.0, 48000.0) < -20.0);          // was heard at 8 kHz, 3 dB down
+    CHECK (std::abs (toneAfter (30000.0, 96000.0, 96000.0)) < 0.01);
+}
+
+/*  SDN while a long path changes. For the 10 ms of the change a path is read at
+    its old and at its new delay, and the nodes are swept side by side for as many
+    samples as no node reads what another has written in the same sweep. Counted
+    with the shorter delay alone, a path near the end of its ring was read where
+    it had just been overwritten. One sample at a time nothing can be: that is
+    what it is compared with. */
+static void testSdnWhileALongPathChanges()
+{
+    using namespace spatcore;
+    static constexpr int nodes = 8, block = 256, blocks = 120;
+    constexpr float scale = 4.0f;
+
+    std::vector<std::vector<reverb::NodePosition>> places (3);      // 8192 - 256 samples are 14.2 m here
+    for (int i = 0; i < nodes; ++i)
+    {
+        const float a = juce::MathConstants<float>::twoPi * static_cast<float> (i) / static_cast<float> (nodes);
+        places[0].push_back ({ 5.0f * std::sin (a), 5.0f * std::cos (a), 3.0f });
+        places[1].push_back ({ 9.0f * std::sin (a), 9.0f * std::cos (a), 3.0f });
+        places[2].push_back ({ 4.0f * std::sin (a), 4.0f * std::cos (a), 3.0f });
+    }
+
+    const auto render = [&] (int step, gpu::SdnHostConfig* host)
+    {
+        reverb::SDNAlgorithm sdn;
+        sdn.prepare (48000.0, block, nodes);
+        reverb::AlgorithmParameters params;
+        params.sdnScale = scale;
+        sdn.setParameters (params);
+
+        std::vector<float> out;
+        juce::Random random (5);
+        juce::AudioBuffer<float> in (nodes, block), wet (nodes, block);
+        for (int b = 0; b < blocks; ++b)
+        {
+            if (b % 40 == 0)
+            {
+                const auto& now = places[static_cast<size_t> (b / 40)];
+                sdn.updateGeometry (now);
+                if (host != nullptr)
+                {
+                    std::vector<gpu::SdnHostConfig::NodePos> pos;
+                    for (const auto& p : now)
+                        pos.push_back ({ p.x, p.y, p.z });
+                    host->recalcDelays (pos.data(), nodes, scale);
+                }
+            }
+
+            for (int n = 0; n < nodes; ++n)
+                for (int s = 0; s < block; ++s)
+                    in.setSample (n, s, random.nextFloat() - 0.5f);
+
+            for (int s = 0; s < block; s += step)
+            {
+                float* ins[nodes];
+                float* outs[nodes];
+                for (int n = 0; n < nodes; ++n)
+                {
+                    ins[n] = in.getWritePointer (n, s);
+                    outs[n] = wet.getWritePointer (n, s);
+                }
+                const juce::AudioBuffer<float> inPart (ins, nodes, step);
+                juce::AudioBuffer<float> outPart (outs, nodes, step);
+                if (host != nullptr)
+                    CHECK (host->chunkSamplesForBlock (step) == sdn.chunkSamplesForBlock (step));
+                sdn.processBlock (inPart, outPart, step);
+                if (host != nullptr)
+                    host->advanceCrossfades (step);
+            }
+            for (int n = 0; n < nodes; ++n)
+                out.insert (out.end(), wet.getReadPointer (n), wet.getReadPointer (n) + block);
+        }
+        return out;
+    };
+
+    gpu::SdnHostConfig host;
+    host.prepare (nodes, 48000.0);
+    const auto byBlocks = render (block, &host), bySamples = render (1, nullptr);
+
+    double worst = -200.0;
+    for (size_t b = 0; b < static_cast<size_t> (blocks); ++b)
+    {
+        double signal = 0.0, error = 0.0;
+        for (size_t i = b * nodes * block; i < (b + 1) * nodes * block; ++i)
+        {
+            signal += static_cast<double> (bySamples[i]) * bySamples[i];
+            error += juce::square (static_cast<double> (byBlocks[i]) - bySamples[i]);
+        }
+        if (signal > 0.0)
+            worst = juce::jmax (worst, 10.0 * std::log10 (juce::jmax (1.0e-20, error / signal)));
+    }
+    std::printf ("SDN while a long path changes: the worst block is %.1f dB off the sweep by samples\n", worst);
+    CHECK (worst < -80.0);
+}
+
+/*  How long the operator has opened the critical actions for. */
+static void testAssistantWindows()
+{
+    spatcore::control::mcp::MCPTierEnforcement tiers;
+    CHECK (! tiers.isSafetyGateOpen() && tiers.secondsUntilGateCloses() == 0);
+    tiers.openSafetyGate();
+    tiers.openTier2AutoConfirm();
+    CHECK (tiers.isSafetyGateOpen() && tiers.secondsUntilGateCloses() == tiers.kSafetyGateLifetimeSec);
+    CHECK (tiers.isTier2AutoConfirmActive() && tiers.secondsUntilTier2AutoConfirmCloses() == tiers.kTier2AutoConfirmLifetimeSec);
+    tiers.closeSafetyGate();
+    tiers.closeTier2AutoConfirm();
+    CHECK (! tiers.isSafetyGateOpen() && ! tiers.isTier2AutoConfirmActive() && tiers.secondsUntilGateCloses() == 0);
+}
+
 /*  The typed-value readers: each form a field shows must read back as the
     value it shows, and a text with no number must read as nothing (a word
     typed by mistake must not become 0 - full level on an attenuation). The
@@ -18194,6 +18329,9 @@ int main()
         testTypedValueReaders();
         testDrawnPath();
         testPartOfAnImpulseResponse();
+        testImpulseResponseAtAnotherRate();
+        testSdnWhileALongPathChanges();
+        testAssistantWindows();
         testTrackingPositionFilterRefusesNonFinite();
         testNetworkJsonNestingScan();
         testMcpRequestGuards();
