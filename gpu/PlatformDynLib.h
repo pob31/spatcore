@@ -7,7 +7,11 @@
 
         Linux:   dlopen / dlsym / readlink("/proc/self/exe")        (libfoo.so)
         macOS:   dlopen / dlsym / _NSGetExecutablePath              (libfoo.dylib)
-        Windows: LoadLibraryA / GetProcAddress / GetModuleFileNameA (foo.dll)
+        Windows: LoadLibraryW / GetProcAddress / GetModuleFileNameW (foo.dll)
+
+    Paths are UTF-8 on every platform. The A functions of Windows take the
+    system's code page: under a folder with a name outside it (Greek on a French
+    system) neither the GPU plugins nor the webcam tracker were found.
 
     The GPU consumers never call this on macOS (its GPU path is the in-process
     Metal backend), but the header must compile there for the head tracker —
@@ -45,6 +49,34 @@ namespace wfsdyn
 
     using LibHandle = HMODULE;
 
+    inline std::wstring widened (const std::string& utf8)
+    {
+        const int n = ::MultiByteToWideChar (CP_UTF8, 0, utf8.data(), (int) utf8.size(), nullptr, 0);
+        std::wstring out ((size_t) (n > 0 ? n : 0), L'\0');
+        if (n > 0) ::MultiByteToWideChar (CP_UTF8, 0, utf8.data(), (int) utf8.size(), out.data(), n);
+        return out;
+    }
+
+    inline std::string narrowed (const std::wstring& wide)
+    {
+        const int n = ::WideCharToMultiByte (CP_UTF8, 0, wide.data(), (int) wide.size(), nullptr, 0, nullptr, nullptr);
+        std::string out ((size_t) (n > 0 ? n : 0), '\0');
+        if (n > 0) ::WideCharToMultiByte (CP_UTF8, 0, wide.data(), (int) wide.size(), out.data(), n, nullptr, nullptr);
+        return out;
+    }
+
+    /** Where a module of this process is, in UTF-8; the executable for nullptr. */
+    inline std::string modulePath (HMODULE module)
+    {
+        for (std::wstring buf (MAX_PATH, L'\0'); buf.size() <= 32768; buf.resize (buf.size() * 2))
+        {
+            const DWORD n = ::GetModuleFileNameW (module, buf.data(), (DWORD) buf.size());
+            if (n == 0) return {};
+            if (n < buf.size()) return narrowed (buf.substr (0, n));
+        }
+        return {};
+    }
+
     // The AMD/HIP runtime (amdhip64_*.dll + hiprtc*.dll) is NOT relocatable: a
     // copy loads but then fails device init (hipErrorNoDevice, "no ROCm-capable
     // device is detected") because it locates its ROCm support files relative to
@@ -60,16 +92,16 @@ namespace wfsdyn
     {
         static const bool once = [] () noexcept -> bool
         {
-            const char* vars[2] = { "HIP_PATH", "ROCM_PATH" };
-            char buf[MAX_PATH];
+            const wchar_t* vars[2] = { L"HIP_PATH", L"ROCM_PATH" };
+            wchar_t buf[MAX_PATH];
             for (int i = 0; i < 2; ++i)
             {
-                const DWORD n = ::GetEnvironmentVariableA (vars[i], buf, (DWORD) sizeof (buf));
-                if (n == 0 || n >= sizeof (buf)) continue;
-                std::string root (buf, n);
-                while (! root.empty() && (root.back() == '\\' || root.back() == '/')) root.pop_back();
+                const DWORD n = ::GetEnvironmentVariableW (vars[i], buf, MAX_PATH);
+                if (n == 0 || n >= MAX_PATH) continue;
+                std::wstring root (buf, n);
+                while (! root.empty() && (root.back() == L'\\' || root.back() == L'/')) root.pop_back();
                 if (root.empty()) continue;
-                ::SetDllDirectoryA ((root + "\\bin").c_str());   // augments search (keeps app dir/System32/PATH)
+                ::SetDllDirectoryW ((root + L"\\bin").c_str());   // augments search (keeps app dir/System32/PATH)
                 return true;
             }
             return false;
@@ -80,17 +112,25 @@ namespace wfsdyn
     inline LibHandle openLib (const char* name) noexcept
     {
         ensureVendorRuntimeSearchPath();
-        return ::LoadLibraryA (name);
+        return ::LoadLibraryW (widened (name).c_str());
     }
+
+    /** Why the last openLib on this thread gave nothing, in the system's words. */
+    inline std::string openError()
+    {
+        const DWORD code = ::GetLastError();
+        wchar_t text[512];
+        DWORD n = ::FormatMessageW (FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0, text, 512, nullptr);
+        while (n > 0 && (text[n - 1] == L'\r' || text[n - 1] == L'\n' || text[n - 1] == L' ')) --n;
+        return narrowed (std::wstring (text, n)) + " (error " + std::to_string (code) + ")";
+    }
+
     inline void*     sym (LibHandle h, const char* s) noexcept { return (void*) ::GetProcAddress (h, s); }
 
     /** Directory containing the running executable (no trailing separator), or "". */
     inline std::string exeDir()
     {
-        char buf[MAX_PATH];
-        const DWORD n = ::GetModuleFileNameA (nullptr, buf, (DWORD) sizeof (buf));
-        if (n == 0 || n >= sizeof (buf)) return {};
-        std::string p (buf, n);
+        const std::string p = modulePath (nullptr);
         const auto slash = p.find_last_of ("\\/");
         return slash == std::string::npos ? std::string {} : p.substr (0, slash);
     }
@@ -103,6 +143,7 @@ namespace wfsdyn
     using LibHandle = void*;
 
     inline LibHandle openLib (const char* name) noexcept { return ::dlopen (name, RTLD_NOW | RTLD_LOCAL); }
+    inline std::string openError() { const char* why = ::dlerror(); return why != nullptr ? why : ""; }
     inline void*     sym (LibHandle h, const char* s) noexcept { return ::dlsym (h, s); }
 
     inline std::string exeDir()
@@ -126,6 +167,7 @@ namespace wfsdyn
     using LibHandle = void*;
 
     inline LibHandle openLib (const char* name) noexcept { return ::dlopen (name, RTLD_NOW | RTLD_LOCAL); }
+    inline std::string openError() { const char* why = ::dlerror(); return why != nullptr ? why : ""; }
     inline void*     sym (LibHandle h, const char* s) noexcept { return ::dlsym (h, s); }
 
     inline std::string exeDir()

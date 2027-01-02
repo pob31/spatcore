@@ -56,6 +56,9 @@ typedef struct WfsHeadtrackPose
     float    rollRad;
     float    confidence;      /* 0..1, tracker-defined quality */
     int32_t  faceDetected;    /* 0 = nothing tracked this frame (angles meaningless) */
+    uint32_t faceNumber;      /* another number: another face is followed from here on, and smoothing
+                                 must not carry over. In the place of padding, so that the size is
+                                 what it was; a plugin from before it has 0 there. */
 } WfsHeadtrackPose;
 
 /** Creation parameters. Zero/absent values mean "plugin default". */
@@ -89,7 +92,12 @@ WFS_HEADTRACK_API void* wfs_headtrack_create(const WfsHeadtrackConfig* config);
 WFS_HEADTRACK_API int32_t wfs_headtrack_start(void* handle, WfsHeadtrackPoseCb cb, void* userData);
 
 /** Stop delivery and release the device. Blocks until the worker thread has
-    joined, so no callback can arrive after this returns. Idempotent. */
+    joined, so no callback can arrive after this returns. Idempotent.
+
+    Both can take seconds with a camera that opens and sends no pictures, or a
+    driver that hangs: call them from a thread that has nothing else to do. Poses
+    that stop coming altogether - they come without a face too - mean that the
+    camera is gone or the tracker failed: stop, and start again. */
 WFS_HEADTRACK_API void wfs_headtrack_stop(void* handle);
 
 /** Destroy an instance (implies stop). The app must NEVER free the handle. */
