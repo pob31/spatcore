@@ -334,6 +334,20 @@ bool HipObBackend::prepare (int numInputs, int numOutputs, int blockSize,
 
     ready = true;
     lastError.clear();
+
+    // Warmup launch, as in the CUDA twin: the first block takes 5 ms at 32 x 32
+    // and 22 ms at 64 x 64 (Radeon 780M, 2027-01-02, tools/gpu-first-block.cpp),
+    // and the cushion after a start is about 20 ms. One silent block here on the
+    // setup thread, then back to the state of a fresh prepare(). The other
+    // families were measured too: they stay under it on every vendor.
+    {
+        std::vector<const float*> warmIn ((size_t) m.numIn, nullptr);
+        std::vector<float*> warmOut ((size_t) m.numOut, nullptr);
+        if (! processBlock (warmIn.data(), warmOut.data()))
+            return false;                    // lastError set, ready cleared
+        reset();
+        m.frBasePrev.assign ((size_t) m.numIn * (size_t) m.numOut, 1.0f);
+    }
     return true;
 }
 
