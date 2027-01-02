@@ -136,6 +136,12 @@ bool MetalFdnBackend::prepare (int numNodes, int blockSize,
         }
 
         m.queue = [m.device newCommandQueue];
+        if (m.queue == nil)
+        {
+            lastError = "Metal gave no command queue";
+            release();
+            return false;
+        }
 
         const int N = m.numNodes;
         const int L = FdnHostConfig::NUM_LINES;
@@ -298,6 +304,12 @@ bool MetalFdnBackend::processBlock (const float* const* inputs, float* const* ou
 
         id<MTLCommandBuffer> cb = [m.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil)      // no command buffer gives no encoder: messages to nil do nothing, and the block would be silence without an error
+        {
+            lastError = "GPU FDN launch failed: Metal gave no command buffer";
+            ready = false;
+            return false;
+        }
 
         [enc setComputePipelineState: m.pso];
         [enc setBuffer: m.bParams         offset: 0 atIndex: 0];

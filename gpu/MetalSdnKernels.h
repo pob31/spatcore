@@ -81,7 +81,7 @@ struct SdnParams
     float lowCoeff;          // 3-band crossover (low)
     float highCoeff;         // 3-band crossover (high)
     float dcPole;            // 0.9995
-    float sdnOutputGain;     // (1 + 18/N) * 0.25
+    float sdnOutputGain;     // k*N/sqrt(N-1): SdnHostConfig::prepare
     float inputDistribution; // 1/N
     float crossfadeRate;     // global; 1/(sr*0.01) while crossfading
     uint  sampleOffset;      // first in-block sample of this chunk

@@ -209,6 +209,12 @@ bool MetalObBackend::prepare (int numInputs, int numOutputs, int blockSize,
         }
 
         m.queue = [m.device newCommandQueue];
+        if (m.queue == nil)
+        {
+            lastError = "Metal gave no command queue";
+            release();
+            return false;
+        }
 
         m.numIn = std::max (1, numInputs);
         m.numOut = std::max (1, numOutputs);
@@ -458,10 +464,9 @@ bool MetalObBackend::processBlock (const float* const* inputs, float* const* out
         // __strong on the by-reference id params is required, not decorative:
         // under -fobjc-arc a reference-to-id parameter defaults to __autoreleasing
         // while the callers below pass __strong locals, which is a hard error.
-        // The app builds these .mm WITHOUT ARC (JUCE's pbxproj sets no
-        // CLANG_ENABLE_OBJC_ARC) so it never sees it, but the Experiments
-        // harnesses build WITH ARC -- and the qualifier is a no-op in non-ARC
-        // mode, so this keeps both modes compiling.
+        // The app, offline-render and the Experiments harnesses all build these
+        // .mm WITH ARC, where a manual release does not compile. The qualifier is
+        // a no-op without it.
         auto stagePair = [matrix] (Impl::PingPong& pp, const float* staged,
                                    std::vector<float>& last,
                                    __strong id<MTLBuffer>& prevArg, __strong id<MTLBuffer>& currArg)
@@ -519,6 +524,12 @@ bool MetalObBackend::processBlock (const float* const* inputs, float* const* out
 
         id<MTLCommandBuffer> cb = [m.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder]; // serial dispatch type
+        if (enc == nil)      // no command buffer gives no encoder: messages to nil do nothing, and the block would be silence without an error
+        {
+            lastError = "GPU launch failed: Metal gave no command buffer";
+            ready = false;
+            return false;
+        }
 
         // K1: per-pair filter + emit + scatter (one thread per pair).
         [enc setComputePipelineState: m.psoPairs];

@@ -200,7 +200,7 @@ bool MetalSdnBackend::prepare (int numNodes, int blockSize, double sampleRate)
                                                     options: copts
                                                       error: &err];
 #if ! __has_feature(objc_arc)
-        [copts release];   // the app builds these .mm without ARC; the harness with it
+        [copts release];   // the app and the harness build these .mm with ARC; a build without it has to let go
 #endif
         if (lib == nil)
         {
@@ -240,6 +240,12 @@ bool MetalSdnBackend::prepare (int numNodes, int blockSize, double sampleRate)
             m.nodeParallel = false;
 
         m.queue = [m.device newCommandQueue];
+        if (m.queue == nil)
+        {
+            lastError = "Metal gave no command queue";
+            release();
+            return false;
+        }
 
         const int N = m.numNodes;
         const int P = std::max (1, m.numPaths);
@@ -557,6 +563,12 @@ bool MetalSdnBackend::processBlock (const float* const* inputs, float* const* ou
         // MTLDispatchTypeConcurrent: chunk k+1's gather would race chunk k's
         // scatter and the SDN would go quietly, non-deterministically wrong.
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil)      // no command buffer gives no encoder: messages to nil do nothing, and the block would be silence without an error
+        {
+            lastError = "GPU SDN launch failed: Metal gave no command buffer";
+            ready = false;
+            return false;
+        }
 
         [enc setComputePipelineState: useNodes ? m.psoNodes : m.pso];
         [enc setBuffer: m.bInputs            offset: 0 atIndex: 1];

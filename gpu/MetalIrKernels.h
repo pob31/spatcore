@@ -17,7 +17,7 @@
     "product" is element-wise — all other bins are ordinary complex numbers.
 
     Dispatch: numNodes threadgroups x bins threads (bins = engine block size,
-    <= 256). One thread owns one (node, bin): a deterministic serial loop over
+    <= 1024: IrConvHostState). One thread owns one (node, bin): a deterministic serial loop over
     segments, no atomics, bit-exact run-to-run.
 */
 

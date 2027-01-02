@@ -10,7 +10,7 @@
     Algorithm notes (FDL MAC, packed-spectrum format) live in the Metal twin.
 
     Dispatch: grid = numNodes blocks, block = bins threads (bins = engine
-    block size P, <= 256). One thread owns one (node, bin): deterministic
+    block size P, <= 1024: IrConvHostState). One thread owns one (node, bin): deterministic
     serial loop over segments, no atomics.
 */
 

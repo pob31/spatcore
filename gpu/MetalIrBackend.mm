@@ -128,6 +128,12 @@ bool MetalIrBackend::prepare (int numNodes, int blockSize,
         }
 
         m.queue = [m.device newCommandQueue];
+        if (m.queue == nil)
+        {
+            lastError = "Metal gave no command queue";
+            release();
+            return false;
+        }
 
         m.numNodes = m.host.getNumNodes();
         m.blockSize = m.host.getBlockSize();
@@ -235,6 +241,12 @@ bool MetalIrBackend::processBlock (const float* const* inputs, float* const* out
 
         id<MTLCommandBuffer> cb = [m.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil)      // no command buffer gives no encoder: messages to nil do nothing, and the block would be silence without an error
+        {
+            lastError = "GPU IR launch failed: Metal gave no command buffer";
+            ready = false;
+            return false;
+        }
 
         [enc setComputePipelineState: m.psoMac];
         [enc setBuffer: m.bParams offset: 0 atIndex: 0];

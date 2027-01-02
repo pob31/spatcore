@@ -190,6 +190,12 @@ bool MetalWfsBackend::prepare (int numInputs, int numOutputs, int blockSize,
         }
 
         m.queue = [m.device newCommandQueue];
+        if (m.queue == nil)
+        {
+            lastError = "Metal gave no command queue";
+            release();
+            return false;
+        }
 
         m.numIn = std::max (1, numInputs);
         m.numOut = std::max (1, numOutputs);
@@ -388,8 +394,8 @@ bool MetalWfsBackend::processBlock (const float* const* inputs, float* const* ou
         // reading either slot while we write it. (Shared storage: a skipped
         // memcpy leaves the slot's previous contents intact — the CUDA skip
         // semantics exactly.)
-        // __strong required for ARC builds (the Experiments harnesses); a no-op
-        // without ARC (the app). See the twin comment in MetalObBackend.mm.
+        // __strong is required under ARC, with which the app builds this too. See
+        // the twin comment in MetalObBackend.mm.
         auto stagePair = [matrix] (Impl::PingPong& pp, const float* staged,
                                    std::vector<float>& last,
                                    __strong id<MTLBuffer>& prevArg, __strong id<MTLBuffer>& currArg)
@@ -437,6 +443,12 @@ bool MetalWfsBackend::processBlock (const float* const* inputs, float* const* ou
 
         id<MTLCommandBuffer> cb = [m.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder]; // serial dispatch type
+        if (enc == nil)      // no command buffer gives no encoder: messages to nil do nothing, and the block would be silence without an error
+        {
+            lastError = "GPU launch failed: Metal gave no command buffer";
+            ready = false;
+            return false;
+        }
 
         // K1: pair role + both ring appends.
         [enc setComputePipelineState: m.psoPairs];
